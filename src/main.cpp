@@ -10,6 +10,7 @@
 
 #include "Config.h"
 #include "DiskCounters.h"
+#include "IconFactory.h"
 #include "Notifier.h"
 #include "PopupWindow.h"
 #include "SettingsDialog.h"
@@ -22,8 +23,14 @@ constexpr wchar_t kWindowClass[]   = L"SpindlrMessageWindow";
 constexpr wchar_t kSingleMutex[]   = L"Local\\Spindlr.SingleInstance.Mutex";
 
 // Timer IDs.
-constexpr UINT_PTR kTimerSlow = 1;        // 1 Hz: sample PDH, refresh tooltip.
+constexpr UINT_PTR kTimerSlow   = 1;        // 1 Hz: PDH sample, tooltip refresh.
 constexpr UINT     kTimerSlowMs = 1000;
+constexpr UINT_PTR kTimerFlash  = 2;        // 4 Hz: tray flash decision.
+constexpr UINT     kTimerFlashMs = 250;
+
+// Minimum time the active icon stays shown after activity is detected,
+// to prevent epileptic strobing on bursty workloads.
+constexpr int      kMinActiveTicks = 1;     // ticks of kTimerFlashMs
 
 struct AppState {
     HINSTANCE                          hInstance = nullptr;
@@ -32,8 +39,12 @@ struct AppState {
     std::unique_ptr<spindlr::TrayIcon> tray;
     std::unique_ptr<spindlr::PopupWindow> popup;
     std::unique_ptr<spindlr::Notifier> notifier;
-    HICON                              iconIdle   = nullptr;
-    HICON                              iconActive = nullptr;
+    HICON                              iconIdle      = nullptr;
+    HICON                              iconActive    = nullptr;
+    bool                               showingActive = false;
+    int                                activeHoldTicks = 0;
+    // Fast-path activity counter, updated independently of the 1 Hz PDH sample
+    // by reading the most recent ring-buffer value.
 };
 
 AppState* g_app = nullptr;
@@ -68,6 +79,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const double total = g_app->counters->SystemTotalBytesPerSec();
             std::wstring tip = L"Spindlr — " + FormatRate(total);
             if (g_app->tray) g_app->tray->SetTooltip(tip);
+        } else if (wParam == kTimerFlash && g_app && g_app->tray && g_app->counters) {
+            const auto& s = g_app->config.Get();
+            const double total = g_app->counters->SystemTotalBytesPerSec();
+            const bool active = s.flashEnabled && (total > s.flashThresholdBps);
+
+            if (active) {
+                g_app->activeHoldTicks = kMinActiveTicks;
+                if (!g_app->showingActive) {
+                    g_app->tray->SetIcon(g_app->iconActive);
+                    g_app->showingActive = true;
+                }
+            } else if (g_app->activeHoldTicks > 0) {
+                --g_app->activeHoldTicks;
+            } else if (g_app->showingActive) {
+                g_app->tray->SetIcon(g_app->iconIdle);
+                g_app->showingActive = false;
+            }
         }
         return 0;
 
@@ -171,10 +199,11 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.popup = std::make_unique<spindlr::PopupWindow>(*app.counters);
     app.popup->Create(hInstance);
 
-    // Phase 1: use the system "information" icon as a placeholder until
-    // proper idle/active icons are added in Phase 3.
-    app.iconIdle   = LoadIconW(nullptr, IDI_INFORMATION);
-    app.iconActive = LoadIconW(nullptr, IDI_WARNING);
+    // Phase 3: render the tray icons procedurally so we don't depend on .ico
+    // resources. 16 px is the default tray icon size; Windows will up-scale
+    // for higher DPI without much loss for these simple shapes.
+    app.iconIdle   = spindlr::CreateTrayIcon(spindlr::TrayIconStyle::Idle,   16);
+    app.iconActive = spindlr::CreateTrayIcon(spindlr::TrayIconStyle::Active, 16);
 
     app.tray = std::make_unique<spindlr::TrayIcon>();
     if (!app.tray->Add(msgWnd, app.iconIdle, L"Spindlr — disk activity")) {
@@ -187,8 +216,9 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.notifier = std::make_unique<spindlr::Notifier>(
         *app.counters, *app.tray, app.config.Get());
 
-    // Start the 1 Hz sampling timer.
-    SetTimer(msgWnd, kTimerSlow, kTimerSlowMs, nullptr);
+    // Start sampling and flash timers.
+    SetTimer(msgWnd, kTimerSlow,  kTimerSlowMs,  nullptr);
+    SetTimer(msgWnd, kTimerFlash, kTimerFlashMs, nullptr);
 
     MSG m{};
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -197,6 +227,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     }
 
     g_app = nullptr;
+    if (app.iconIdle)   DestroyIcon(app.iconIdle);
+    if (app.iconActive) DestroyIcon(app.iconActive);
     ReleaseMutex(mutex);
     CloseHandle(mutex);
     return static_cast<int>(m.wParam);

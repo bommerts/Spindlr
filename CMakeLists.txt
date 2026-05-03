@@ -26,6 +26,7 @@ set(SPINDLR_SOURCES
     src/main.cpp
     src/TrayIcon.cpp
     src/DiskCounters.cpp
+    src/IconFactory.cpp
     src/PopupWindow.cpp
     src/SettingsDialog.cpp
     src/Config.cpp
@@ -35,6 +36,7 @@ set(SPINDLR_SOURCES
 set(SPINDLR_HEADERS
     src/TrayIcon.h
     src/DiskCounters.h
+    src/IconFactory.h
     src/PopupWindow.h
     src/SettingsDialog.h
     src/Config.h
