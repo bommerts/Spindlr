@@ -31,6 +31,7 @@ set(SPINDLR_SOURCES
     src/SettingsDialog.cpp
     src/Config.cpp
     src/Notifier.cpp
+    src/DarkMode.cpp
 )
 
 set(SPINDLR_HEADERS
@@ -41,6 +42,7 @@ set(SPINDLR_HEADERS
     src/SettingsDialog.h
     src/Config.h
     src/Notifier.h
+    src/DarkMode.h
 )
 
 set(SPINDLR_RESOURCES
@@ -65,6 +67,8 @@ target_link_libraries(spindlr PRIVATE
     gdi32
     ole32
     shlwapi
+    dwmapi
+    uxtheme
 )
 
 # Subsystem already set by WIN32 above; ensure entry point is wWinMain.

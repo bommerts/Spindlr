@@ -33,8 +33,11 @@ constexpr UINT_PTR kTimerFlash  = 2;        // 4 Hz: tray flash decision.
 constexpr UINT     kTimerFlashMs = 250;
 
 // Minimum time the active icon stays shown after activity is detected,
-// to prevent epileptic strobing on bursty workloads.
-constexpr int      kMinActiveTicks = 1;     // ticks of kTimerFlashMs
+// to prevent epileptic strobing on bursty workloads. At 250 ms/tick this
+// keeps the "lit" icon visible for ~750 ms after the last sampled burst,
+// which makes brief I/O bursts (a single 1 Hz PDH sample) actually
+// perceptible in the tray instead of flickering past unnoticed.
+constexpr int      kMinActiveTicks = 3;     // ticks of kTimerFlashMs
 
 struct AppState {
     HINSTANCE                          hInstance = nullptr;
@@ -131,8 +134,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case spindlr::IDM_TRAY_SETTINGS: {
             if (g_app) {
+                const spindlr::Theme prevTheme = g_app->config.Get().theme;
                 spindlr::SettingsDialog dlg(g_app->config);
                 dlg.Show(hwnd, g_app->hInstance);
+                const spindlr::Theme newTheme = g_app->config.Get().theme;
+                if (newTheme != prevTheme && g_app->popup) {
+                    g_app->popup->SetTheme(newTheme);
+                }
             }
             return 0;
         }
@@ -211,6 +219,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
 
     app.popup = std::make_unique<spindlr::PopupWindow>(*app.counters);
     app.popup->Create(hInstance);
+    app.popup->SetTheme(app.config.Get().theme);
 
     // Phase 3: render the tray icons procedurally so we don't depend on .ico
     // resources. 16 px is the default tray icon size; Windows will up-scale

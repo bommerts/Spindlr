@@ -70,6 +70,13 @@ bool Config::Load() {
     settings_.notifyCooldownSec  = GetPrivateProfileIntW(kSection, L"NotifyCooldownSec", settings_.notifyCooldownSec, p);
     settings_.sampleIntervalMs   = GetPrivateProfileIntW(kSection, L"SampleIntervalMs",  settings_.sampleIntervalMs,  p);
     settings_.autostart          = GetPrivateProfileIntW(kSection, L"Autostart",         settings_.autostart          ? 1 : 0, p) != 0;
+
+    // Theme: clamp to known enum values.
+    int theme = GetPrivateProfileIntW(kSection, L"Theme", static_cast<int>(settings_.theme), p);
+    if (theme < static_cast<int>(Theme::System) || theme > static_cast<int>(Theme::Dark)) {
+        theme = static_cast<int>(Theme::System);
+    }
+    settings_.theme = static_cast<Theme>(theme);
     return true;
 }
 
@@ -86,6 +93,7 @@ bool Config::Save() const {
     WriteInt   (L"NotifyCooldownSec", settings_.notifyCooldownSec,            p);
     WriteInt   (L"SampleIntervalMs",  settings_.sampleIntervalMs,             p);
     WriteInt   (L"Autostart",         settings_.autostart ? 1 : 0,            p);
+    WriteInt   (L"Theme",             static_cast<int>(settings_.theme),      p);
     return true;
 }
 

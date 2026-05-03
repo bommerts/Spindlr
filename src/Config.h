@@ -8,6 +8,15 @@
 
 namespace spindlr {
 
+// User-facing appearance preference. Resolved to a concrete light/dark choice
+// at paint time via spindlr::ResolveDark(); System reads the current Windows
+// "Apps use light theme" setting from HKCU.
+enum class Theme : int {
+    System = 0,
+    Light  = 1,
+    Dark   = 2,
+};
+
 struct Settings {
     // Flash
     bool   flashEnabled        = true;
@@ -20,6 +29,7 @@ struct Settings {
     // General
     int    sampleIntervalMs    = 1000;
     bool   autostart           = false;
+    Theme  theme               = Theme::System;
 };
 
 class Config {

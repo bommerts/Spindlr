@@ -13,6 +13,8 @@
 #include <windows.h>
 #include <commctrl.h>
 
+#include "Config.h"
+
 namespace spindlr {
 
 class DiskCounters;
@@ -37,6 +39,9 @@ public:
 
     HWND Handle() const { return hwnd_; }
 
+    // Update the colour scheme. Re-tints the ListView and triggers a repaint.
+    void SetTheme(Theme theme);
+
 private:
     static LRESULT CALLBACK WndProcThunk(HWND, UINT, WPARAM, LPARAM);
     LRESULT WndProc(UINT msg, WPARAM wParam, LPARAM lParam);
@@ -51,6 +56,8 @@ private:
     HWND          listView_   = nullptr;
     HFONT         font_       = nullptr;
     HFONT         fontBold_   = nullptr;
+    Theme         theme_      = Theme::System;
+    bool          dark_       = false;
 
     static constexpr UINT_PTR kRefreshTimer   = 100;
     static constexpr UINT     kRefreshTimerMs = 500;

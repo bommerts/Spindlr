@@ -1,5 +1,6 @@
 #include "PopupWindow.h"
 
+#include "DarkMode.h"
 #include "DiskCounters.h"
 
 #include <shellapi.h>
@@ -81,7 +82,8 @@ bool PopupWindow::Create(HINSTANCE hInstance) {
     wc.lpfnWndProc   = &PopupWindow::WndProcThunk;
     wc.hInstance     = hInstance;
     wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+    // Background is painted in WM_ERASEBKGND from the resolved theme palette.
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = kClassName;
     RegisterClassExW(&wc); // ignore "already exists" on re-init paths
 
@@ -125,6 +127,7 @@ bool PopupWindow::Create(HINSTANCE hInstance) {
     addCol(L"Total/s",   75, LVCFMT_RIGHT);
 
     LayoutChildren();
+    SetTheme(theme_);
     return true;
 }
 
@@ -207,6 +210,22 @@ void PopupWindow::Hide() {
     ShowWindow(hwnd_, SW_HIDE);
 }
 
+void PopupWindow::SetTheme(Theme theme) {
+    theme_ = theme;
+    dark_  = ResolveDark(theme);
+    if (listView_) {
+        const ThemeBrushes& br = GetThemeBrushes(dark_);
+        ListView_SetBkColor    (listView_, br.ctlBgColor);
+        ListView_SetTextBkColor(listView_, br.ctlBgColor);
+        ListView_SetTextColor  (listView_, br.fg);
+        ApplyDarkExplorerTheme(listView_, dark_);
+    }
+    if (hwnd_) {
+        EnableDarkTitleBar(hwnd_, dark_);
+        InvalidateRect(hwnd_, nullptr, TRUE);
+    }
+}
+
 void PopupWindow::RefreshData() {
     if (!listView_) return;
 
@@ -248,11 +267,18 @@ void PopupWindow::OnPaint() {
     RECT client;
     GetClientRect(hwnd_, &client);
 
+    const ThemeBrushes& br = GetThemeBrushes(dark_);
+    const COLORREF sparkBg     = dark_ ? RGB(38, 38, 40)   : RGB(245, 247, 250);
+    const COLORREF sparkFrame  = dark_ ? RGB(70, 70, 75)   : RGB(200, 205, 215);
+    const COLORREF sparkLine   = dark_ ? RGB(120, 180, 255): RGB(60,  140, 240);
+    const COLORREF perDiskFg   = dark_ ? RGB(210, 210, 210): RGB(60,  60,  70);
+    const COLORREF subFg       = br.subFg;
+
     SetBkMode(hdc, TRANSPARENT);
 
     // ----- Header -----
     HFONT oldFont = static_cast<HFONT>(SelectObject(hdc, fontBold_));
-    SetTextColor(hdc, RGB(20, 20, 20));
+    SetTextColor(hdc, br.fg);
 
     std::wstring header = L"Disk activity   " + FormatRate(counters_.SystemTotalBytesPerSec());
     RECT headerRect{ kPadding, kPadding,
@@ -266,11 +292,11 @@ void PopupWindow::OnPaint() {
                     client.right - kPadding,
                     kPadding + kHeaderHeight + kSparkHeight };
 
-    HBRUSH bgBrush = CreateSolidBrush(RGB(245, 247, 250));
+    HBRUSH bgBrush = CreateSolidBrush(sparkBg);
     FillRect(hdc, &sparkRect, bgBrush);
     DeleteObject(bgBrush);
 
-    HPEN frame = CreatePen(PS_SOLID, 1, RGB(200, 205, 215));
+    HPEN frame = CreatePen(PS_SOLID, 1, sparkFrame);
     HPEN oldPen = static_cast<HPEN>(SelectObject(hdc, frame));
     HBRUSH oldBrush = static_cast<HBRUSH>(SelectObject(hdc, GetStockObject(NULL_BRUSH)));
     Rectangle(hdc, sparkRect.left, sparkRect.top, sparkRect.right, sparkRect.bottom);
@@ -298,7 +324,7 @@ void PopupWindow::OnPaint() {
                           static_cast<int>(history[i] / maxV * sparkH);
             pts.push_back({ x, y });
         }
-        HPEN linePen = CreatePen(PS_SOLID, 2, RGB(60, 140, 240));
+        HPEN linePen = CreatePen(PS_SOLID, 2, sparkLine);
         HPEN oldLinePen = static_cast<HPEN>(SelectObject(hdc, linePen));
         Polyline(hdc, pts.data(), static_cast<int>(pts.size()));
         SelectObject(hdc, oldLinePen);
@@ -309,7 +335,7 @@ void PopupWindow::OnPaint() {
         RECT peakRect = sparkRect;
         peakRect.right -= 4;
         peakRect.top   += 2;
-        SetTextColor(hdc, RGB(110, 115, 125));
+        SetTextColor(hdc, subFg);
         DrawTextW(hdc, peak.c_str(), -1, &peakRect,
                   DT_RIGHT | DT_TOP | DT_SINGLELINE);
     }
@@ -318,7 +344,7 @@ void PopupWindow::OnPaint() {
     const auto disks = counters_.PerDiskTotals();
     const int rowsTop = client.bottom - kPadding -
                         kPerDiskRowH * kMaxPerDiskRows;
-    SetTextColor(hdc, RGB(60, 60, 70));
+    SetTextColor(hdc, perDiskFg);
     int yRow = rowsTop;
     int shown = 0;
     for (const auto& d : disks) {
@@ -352,6 +378,15 @@ LRESULT PopupWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_PAINT:
         OnPaint();
         return 0;
+
+    case WM_ERASEBKGND: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        RECT rc;
+        GetClientRect(hwnd_, &rc);
+        const ThemeBrushes& br = GetThemeBrushes(dark_);
+        FillRect(hdc, &rc, br.bg);
+        return 1;
+    }
 
     case WM_TIMER:
         if (wParam == kRefreshTimer) {
