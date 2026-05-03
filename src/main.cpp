@@ -106,7 +106,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (event) {
         case NIN_SELECT:
         case NIN_KEYSELECT:
-            if (g_app && g_app->popup) g_app->popup->ShowNearTray();
+            if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd);
             return 0;
         case WM_CONTEXTMENU:
             if (g_app && g_app->tray) g_app->tray->ShowContextMenu(hwnd);
@@ -118,7 +118,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_COMMAND: {
         switch (LOWORD(wParam)) {
         case spindlr::IDM_TRAY_SHOW:
-            if (g_app && g_app->popup) g_app->popup->ShowNearTray();
+            if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd);
             return 0;
         case spindlr::IDM_TRAY_SETTINGS: {
             if (g_app) {
