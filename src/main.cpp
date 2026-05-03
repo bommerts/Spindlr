@@ -79,6 +79,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const double total = g_app->counters->SystemTotalBytesPerSec();
             std::wstring tip = L"Spindlr — " + FormatRate(total);
             if (g_app->tray) g_app->tray->SetTooltip(tip);
+            if (g_app->notifier) g_app->notifier->Tick();
         } else if (wParam == kTimerFlash && g_app && g_app->tray && g_app->counters) {
             const auto& s = g_app->config.Get();
             const double total = g_app->counters->SystemTotalBytesPerSec();

@@ -1,9 +1,9 @@
 #pragma once
 
 // Watches DiskCounters for sustained high I/O and fires balloon notifications.
-// Implementation deferred to Phase 5.
 
 #include <chrono>
+#include <deque>
 
 namespace spindlr {
 
@@ -22,6 +22,7 @@ private:
     DiskCounters&   counters_;
     TrayIcon&       tray_;
     const Settings& settings_;
+    std::deque<double> window_;
     std::chrono::steady_clock::time_point lastNotification_{};
 };
 
