@@ -21,6 +21,10 @@ namespace {
 constexpr wchar_t kAppName[]       = L"Spindlr";
 constexpr wchar_t kWindowClass[]   = L"SpindlrMessageWindow";
 constexpr wchar_t kSingleMutex[]   = L"Local\\Spindlr.SingleInstance.Mutex";
+constexpr wchar_t kBroadcastMsgName[] = L"SpindlrShowPopupV1";
+
+// Resolved at startup; nonzero means "another instance asked us to show the popup".
+UINT g_broadcastMsg = 0;
 
 // Timer IDs.
 constexpr UINT_PTR kTimerSlow   = 1;        // 1 Hz: PDH sample, tooltip refresh.
@@ -72,6 +76,10 @@ void ShowAbout(HWND owner) {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (g_broadcastMsg && msg == g_broadcastMsg) {
+        if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd);
+        return 0;
+    }
     switch (msg) {
     case WM_TIMER:
         if (wParam == kTimerSlow && g_app && g_app->counters) {
@@ -171,9 +179,13 @@ HWND CreateMessageWindow(HINSTANCE hInstance) {
 
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     // Single-instance guard.
+    g_broadcastMsg = RegisterWindowMessageW(kBroadcastMsgName);
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kSingleMutex);
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-        // TODO (Phase 7): broadcast a message to wake the running instance's popup.
+        // Tell the running instance to surface its popup, then exit.
+        if (g_broadcastMsg) {
+            PostMessageW(HWND_BROADCAST, g_broadcastMsg, 0, 0);
+        }
         if (mutex) CloseHandle(mutex);
         return 0;
     }

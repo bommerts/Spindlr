@@ -6,11 +6,24 @@ A lightweight Windows tray utility that surfaces real-time disk I/O at a glance.
 - Single-click reveals a popup with the top processes by disk I/O, a 60-second sparkline, and per-physical-disk breakdown
 - Optional toast/balloon notifications when sustained high I/O is detected
 
-Pure C++ / Win32, single ~1 MB executable, no installer required, runs as a standard user.
+Pure C++ / Win32, single ~230 KB executable, no installer required, runs as a standard user.
 
 ## Status
 
-Early scaffolding. See [src/](src/) for the in-progress implementation.
+v0.1 — all seven phases implemented. Single self-contained 64-bit `.exe`
+(~230 KB), no installer required, no .NET runtime, no VC++ redistributable.
+Runs as a standard user.
+
+## Phases
+
+1. ✅ Skeleton & tray presence
+2. ✅ PDH data layer (per-process + per-disk I/O via `Process V2`)
+3. ✅ Tray flash indicator (procedurally rendered icons)
+4. ✅ Popup window (sparkline + ListView + per-disk panel)
+5. ✅ Sustained-I/O notifications (balloon)
+6. ✅ Settings dialog & persistence (INI in `%APPDATA%\Spindlr\`, autostart)
+7. ✅ Polish & packaging (single-instance guard with broadcast wake-up,
+   static CRT, release build verified)
 
 ## Building
 
@@ -25,16 +38,6 @@ cmake --build --preset msvc-x64-release
 ```
 
 The output binary lands in `build\msvc-x64-release\spindlr.exe`.
-
-## Phases
-
-1. Skeleton & tray presence
-2. PDH data layer
-3. Tray flash indicator
-4. Popup window (top processes + sparkline + per-disk)
-5. Sustained-I/O notifications
-6. Settings dialog & persistence
-7. Polish & packaging
 
 ## License
 
