@@ -1,0 +1,45 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "cmake: configure debug",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--preset", "msvc-x64-debug"],
+            "options": {
+                "env": {
+                    "PATH": "C:\\Program Files\\CMake\\bin;${env:PATH}"
+                }
+            },
+            "problemMatcher": []
+        },
+        {
+            "label": "cmake: build debug",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "--preset", "msvc-x64-debug"],
+            "options": {
+                "env": {
+                    "PATH": "C:\\Program Files\\CMake\\bin;${env:PATH}"
+                }
+            },
+            "group": {
+                "kind": "build",
+                "isDefault": true
+            },
+            "problemMatcher": ["$msCompile"]
+        },
+        {
+            "label": "cmake: build release",
+            "type": "shell",
+            "command": "cmake",
+            "args": ["--build", "--preset", "msvc-x64-release"],
+            "options": {
+                "env": {
+                    "PATH": "C:\\Program Files\\CMake\\bin;${env:PATH}"
+                }
+            },
+            "problemMatcher": ["$msCompile"]
+        }
+    ]
+}
