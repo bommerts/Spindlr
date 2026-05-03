@@ -71,3 +71,16 @@ if(MSVC)
         LINK_FLAGS "/ENTRY:wWinMainCRTStartup /MANIFEST:NO"
     )
 endif()
+
+# ---- Optional smoke-test console exe for the PDH layer ----
+option(SPINDLR_BUILD_TESTS "Build standalone test executables" ON)
+
+if(SPINDLR_BUILD_TESTS)
+    add_executable(spindlr_pdhtest
+        tests/pdh_smoke.cpp
+        src/DiskCounters.cpp
+        src/DiskCounters.h
+    )
+    target_include_directories(spindlr_pdhtest PRIVATE src)
+    target_link_libraries(spindlr_pdhtest PRIVATE pdh)
+endif()

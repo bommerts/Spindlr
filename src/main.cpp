@@ -6,6 +6,7 @@
 #include <shellapi.h>
 
 #include <memory>
+#include <string>
 
 #include "Config.h"
 #include "DiskCounters.h"
@@ -20,6 +21,10 @@ constexpr wchar_t kAppName[]       = L"Spindlr";
 constexpr wchar_t kWindowClass[]   = L"SpindlrMessageWindow";
 constexpr wchar_t kSingleMutex[]   = L"Local\\Spindlr.SingleInstance.Mutex";
 
+// Timer IDs.
+constexpr UINT_PTR kTimerSlow = 1;        // 1 Hz: sample PDH, refresh tooltip.
+constexpr UINT     kTimerSlowMs = 1000;
+
 struct AppState {
     HINSTANCE                          hInstance = nullptr;
     spindlr::Config                    config;
@@ -33,6 +38,20 @@ struct AppState {
 
 AppState* g_app = nullptr;
 
+// Format a bytes/sec value as a short human-readable string (e.g. "12.3 MB/s").
+std::wstring FormatRate(double bps) {
+    const wchar_t* unit = L"B/s";
+    double v = bps;
+    if (v >= 1024.0 * 1024.0 * 1024.0) { v /= 1024.0 * 1024.0 * 1024.0; unit = L"GB/s"; }
+    else if (v >= 1024.0 * 1024.0)     { v /= 1024.0 * 1024.0;          unit = L"MB/s"; }
+    else if (v >= 1024.0)              { v /= 1024.0;                   unit = L"KB/s"; }
+    wchar_t buf[64];
+    if (v >= 100.0)      swprintf_s(buf, L"%.0f %s", v, unit);
+    else if (v >= 10.0)  swprintf_s(buf, L"%.1f %s", v, unit);
+    else                 swprintf_s(buf, L"%.2f %s", v, unit);
+    return buf;
+}
+
 void ShowAbout(HWND owner) {
     MessageBoxW(owner,
                 L"Spindlr — see what's hitting your disk.\n\n"
@@ -43,6 +62,15 @@ void ShowAbout(HWND owner) {
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_TIMER:
+        if (wParam == kTimerSlow && g_app && g_app->counters) {
+            g_app->counters->Sample();
+            const double total = g_app->counters->SystemTotalBytesPerSec();
+            std::wstring tip = L"Spindlr — " + FormatRate(total);
+            if (g_app->tray) g_app->tray->SetTooltip(tip);
+        }
+        return 0;
+
     case spindlr::WM_SPINDLR_TRAY: {
         // With NOTIFYICON_VERSION_4, LOWORD(lParam) is the notification event
         // and HIWORD(lParam) is the icon ID.
@@ -158,6 +186,9 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
 
     app.notifier = std::make_unique<spindlr::Notifier>(
         *app.counters, *app.tray, app.config.Get());
+
+    // Start the 1 Hz sampling timer.
+    SetTimer(msgWnd, kTimerSlow, kTimerSlowMs, nullptr);
 
     MSG m{};
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
