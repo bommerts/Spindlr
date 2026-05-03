@@ -1,0 +1,172 @@
+// Spindlr — disk activity tray utility
+// Copyright (c) 2026 Joe Farrell. PolyForm Noncommercial 1.0.0.
+
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+
+#include <memory>
+
+#include "Config.h"
+#include "DiskCounters.h"
+#include "Notifier.h"
+#include "PopupWindow.h"
+#include "SettingsDialog.h"
+#include "TrayIcon.h"
+
+namespace {
+
+constexpr wchar_t kAppName[]       = L"Spindlr";
+constexpr wchar_t kWindowClass[]   = L"SpindlrMessageWindow";
+constexpr wchar_t kSingleMutex[]   = L"Local\\Spindlr.SingleInstance.Mutex";
+
+struct AppState {
+    HINSTANCE                          hInstance = nullptr;
+    spindlr::Config                    config;
+    std::unique_ptr<spindlr::DiskCounters> counters;
+    std::unique_ptr<spindlr::TrayIcon> tray;
+    std::unique_ptr<spindlr::PopupWindow> popup;
+    std::unique_ptr<spindlr::Notifier> notifier;
+    HICON                              iconIdle   = nullptr;
+    HICON                              iconActive = nullptr;
+};
+
+AppState* g_app = nullptr;
+
+void ShowAbout(HWND owner) {
+    MessageBoxW(owner,
+                L"Spindlr — see what's hitting your disk.\n\n"
+                L"© 2026 Joe Farrell\nLicensed under PolyForm Noncommercial 1.0.0.",
+                L"About Spindlr",
+                MB_OK | MB_ICONINFORMATION);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+    case spindlr::WM_SPINDLR_TRAY: {
+        // With NOTIFYICON_VERSION_4, LOWORD(lParam) is the notification event
+        // and HIWORD(lParam) is the icon ID.
+        const UINT event = LOWORD(lParam);
+        switch (event) {
+        case NIN_SELECT:
+        case NIN_KEYSELECT:
+            if (g_app && g_app->popup) g_app->popup->ShowNearTray();
+            return 0;
+        case WM_CONTEXTMENU:
+            if (g_app && g_app->tray) g_app->tray->ShowContextMenu(hwnd);
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_COMMAND: {
+        switch (LOWORD(wParam)) {
+        case spindlr::IDM_TRAY_SHOW:
+            if (g_app && g_app->popup) g_app->popup->ShowNearTray();
+            return 0;
+        case spindlr::IDM_TRAY_SETTINGS: {
+            if (g_app) {
+                spindlr::SettingsDialog dlg(g_app->config);
+                dlg.Show(hwnd, g_app->hInstance);
+            }
+            return 0;
+        }
+        case spindlr::IDM_TRAY_ABOUT:
+            ShowAbout(hwnd);
+            return 0;
+        case spindlr::IDM_TRAY_EXIT:
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_QUERYENDSESSION:
+        return TRUE;
+
+    case WM_ENDSESSION:
+        if (g_app && g_app->tray) g_app->tray->Remove();
+        return 0;
+
+    case WM_DESTROY:
+        if (g_app && g_app->tray) g_app->tray->Remove();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+HWND CreateMessageWindow(HINSTANCE hInstance) {
+    WNDCLASSEXW wc{};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = WndProc;
+    wc.hInstance     = hInstance;
+    wc.lpszClassName = kWindowClass;
+    if (!RegisterClassExW(&wc)) return nullptr;
+
+    // HWND_MESSAGE windows are invisible, receive messages only.
+    return CreateWindowExW(0, kWindowClass, kAppName, 0,
+                           0, 0, 0, 0,
+                           HWND_MESSAGE, nullptr, hInstance, nullptr);
+}
+
+} // namespace
+
+int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
+    // Single-instance guard.
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, kSingleMutex);
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        // TODO (Phase 7): broadcast a message to wake the running instance's popup.
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    AppState app;
+    app.hInstance = hInstance;
+    g_app         = &app;
+
+    app.config.Load();
+
+    HWND msgWnd = CreateMessageWindow(hInstance);
+    if (!msgWnd) {
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        return 1;
+    }
+
+    app.counters = std::make_unique<spindlr::DiskCounters>();
+    app.counters->Initialize();
+
+    app.popup = std::make_unique<spindlr::PopupWindow>(*app.counters);
+    app.popup->Create(hInstance);
+
+    // Phase 1: use the system "information" icon as a placeholder until
+    // proper idle/active icons are added in Phase 3.
+    app.iconIdle   = LoadIconW(nullptr, IDI_INFORMATION);
+    app.iconActive = LoadIconW(nullptr, IDI_WARNING);
+
+    app.tray = std::make_unique<spindlr::TrayIcon>();
+    if (!app.tray->Add(msgWnd, app.iconIdle, L"Spindlr — disk activity")) {
+        DestroyWindow(msgWnd);
+        ReleaseMutex(mutex);
+        CloseHandle(mutex);
+        return 1;
+    }
+
+    app.notifier = std::make_unique<spindlr::Notifier>(
+        *app.counters, *app.tray, app.config.Get());
+
+    MSG m{};
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+
+    g_app = nullptr;
+    ReleaseMutex(mutex);
+    CloseHandle(mutex);
+    return static_cast<int>(m.wParam);
+}
