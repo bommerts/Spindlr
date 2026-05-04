@@ -136,10 +136,21 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if (g_app) {
                 const spindlr::Theme prevTheme = g_app->config.Get().theme;
                 spindlr::SettingsDialog dlg(g_app->config);
+                // Live preview: while the dialog is open, push every theme
+                // pick straight into the popup so the change is visible
+                // immediately (instead of only after the user clicks OK).
+                dlg.SetThemeChangeCallback([](spindlr::Theme t) {
+                    if (g_app && g_app->popup) g_app->popup->SetTheme(t);
+                });
                 dlg.Show(hwnd, g_app->hInstance);
                 const spindlr::Theme newTheme = g_app->config.Get().theme;
+                // If the user accepted, prevTheme/newTheme will have already
+                // been pushed live. If they cancelled, restore the popup to
+                // the saved theme so the live preview is reverted.
                 if (newTheme != prevTheme && g_app->popup) {
                     g_app->popup->SetTheme(newTheme);
+                } else if (g_app->popup) {
+                    g_app->popup->SetTheme(g_app->config.Get().theme);
                 }
             }
             return 0;
