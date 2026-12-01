@@ -19,6 +19,7 @@ public:
     // when the user accepts (clicks OK).
     void SetThemeChangeCallback(std::function<void(Theme)> cb);
 
+    // If a Settings dialog is already open, brings it to the foreground and returns 0.
     INT_PTR Show(HWND parent, HINSTANCE hInstance);
 
 private:

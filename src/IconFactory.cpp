@@ -1,5 +1,6 @@
 #include "IconFactory.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -29,21 +30,19 @@ struct Color {
     BYTE r, g, b, a;
 };
 
-// Pre-multiplied alpha blend onto a BGRA pixel.
-inline void BlendPixel(BYTE* px, Color c) {
+// Write premultiplied BGRA pixel onto an initially transparent canvas.
+inline void WritePixel(BYTE* px, Color c) {
     const int a = c.a;
-    const int ia = 255 - a;
-    px[0] = static_cast<BYTE>((c.b * a + px[0] * ia) / 255);
-    px[1] = static_cast<BYTE>((c.g * a + px[1] * ia) / 255);
-    px[2] = static_cast<BYTE>((c.r * a + px[2] * ia) / 255);
-    px[3] = static_cast<BYTE>(a + (px[3] * ia) / 255);
+    px[0] = static_cast<BYTE>((c.b * a + 127) / 255);
+    px[1] = static_cast<BYTE>((c.g * a + 127) / 255);
+    px[2] = static_cast<BYTE>((c.r * a + 127) / 255);
+    px[3] = static_cast<BYTE>(a);
 }
 
 // Anti-aliased annular disc:
 //   - Pixels strictly inside `rInner` get `inner`.
 //   - Pixels in the ring [rInner, rOuter] get `ring`.
-//   - The outer edge is anti-aliased.
-//   - The boundary between ring and inner is anti-aliased.
+//   - Both boundaries are anti-aliased.
 // Set `inner.a == 0` to leave the center transparent (outline-only look).
 void DrawDisc(BYTE* pixels, int sizePx,
               double rInner, double rOuter,
@@ -52,34 +51,41 @@ void DrawDisc(BYTE* pixels, int sizePx,
     const double cy = (sizePx - 1) / 2.0;
 
     for (int y = 0; y < sizePx; ++y) {
+        const double dy = y - cy;
+        const double dy2 = dy * dy;
         for (int x = 0; x < sizePx; ++x) {
             const double dx = x - cx;
-            const double dy = y - cy;
-            const double dist = std::sqrt(dx * dx + dy * dy);
+            const double dist = std::sqrt(dx * dx + dy2);
             BYTE* px = pixels + (y * sizePx + x) * 4;
 
             if (dist <= rInner - 0.5) {
-                if (inner.a) BlendPixel(px, inner);
+                if (inner.a) WritePixel(px, inner);
             } else if (dist <= rInner + 0.5) {
                 // AA boundary between inner and ring.
                 const double t = rInner + 0.5 - dist; // 0..1, 1 = inside
-                Color blended = {
-                    static_cast<BYTE>(ring.r * (1 - t) + inner.r * t),
-                    static_cast<BYTE>(ring.g * (1 - t) + inner.g * t),
-                    static_cast<BYTE>(ring.b * (1 - t) + inner.b * t),
-                    static_cast<BYTE>(ring.a * (1 - t) + inner.a * t),
-                };
-                BlendPixel(px, blended);
+                if (inner.a == 0) {
+                    // Hollow center: fade ring alpha cleanly without darkening its RGB.
+                    Color edge = ring;
+                    edge.a = static_cast<BYTE>(std::lround(ring.a * (1.0 - t)));
+                    WritePixel(px, edge);
+                } else {
+                    Color blended = {
+                        static_cast<BYTE>(std::lround(ring.r * (1.0 - t) + inner.r * t)),
+                        static_cast<BYTE>(std::lround(ring.g * (1.0 - t) + inner.g * t)),
+                        static_cast<BYTE>(std::lround(ring.b * (1.0 - t) + inner.b * t)),
+                        static_cast<BYTE>(std::lround(ring.a * (1.0 - t) + inner.a * t)),
+                    };
+                    WritePixel(px, blended);
+                }
             } else if (dist <= rOuter - 0.5) {
-                BlendPixel(px, ring);
+                WritePixel(px, ring);
             } else if (dist <= rOuter + 0.5) {
                 // AA outer edge.
                 const double t = rOuter + 0.5 - dist; // 0..1
                 Color edge = ring;
-                edge.a = static_cast<BYTE>(ring.a * t);
-                BlendPixel(px, edge);
+                edge.a = static_cast<BYTE>(std::lround(ring.a * t));
+                WritePixel(px, edge);
             }
-            // else: leave transparent
         }
     }
 }
@@ -102,28 +108,31 @@ HICON CreateTrayIcon(TrayIconStyle style, int sizePx) {
     // Render the icon as a disk-activity LED:
     //   - Idle:   dim hollow ring ("off"). Easy to ignore at a glance.
     //   - Active: bright amber filled disc with a darker rim ("lit"). Pops
-    //             against both light and dark taskbars and reads as "the
-    //             drive light just came on" rather than "subtle color shift".
-    const double rOuter = sizePx / 2.0 - 0.5;          // outermost circle
+    //             against both light and dark taskbars.
+    const double rOuter = sizePx / 2.0 - 0.5;
     const double ringThickness = std::max(1.5, sizePx / 8.0);
     const double rInner = rOuter - ringThickness;
 
     Color inner{}, ring{};
     if (style == TrayIconStyle::Active) {
-        inner = { 255, 170,  20, 255 };  // bright amber fill
-        ring  = { 180,  90,   0, 255 };  // darker amber rim
+        inner = { 255, 170,  20, 255 }; // bright amber fill
+        ring  = { 180,  90,   0, 255 }; // darker amber rim
     } else {
-        inner = {   0,   0,   0,   0 };  // fully transparent center
-        ring  = { 150, 150, 155, 200 };  // dim translucent gray ring
+        inner = {   0,   0,   0,   0 }; // fully transparent center
+        ring  = { 150, 150, 155, 200 }; // dim translucent gray ring
     }
     DrawDisc(pixels, sizePx, rInner, rOuter, inner, ring);
 
     // Mask bitmap is required by CreateIconIndirect even for 32-bpp icons.
     // Initialize to zeros so transparency comes purely from the color bitmap's
-    // alpha channel (CreateBitmap with NULL bits leaves contents undefined).
+    // alpha channel.
     const int maskStride = ((sizePx + 15) / 16) * 2; // word-aligned per row
     std::vector<BYTE> maskBits(static_cast<size_t>(maskStride) * sizePx, 0);
     HBITMAP mask = CreateBitmap(sizePx, sizePx, 1, 1, maskBits.data());
+    if (!mask) {
+        DeleteObject(color);
+        return nullptr;
+    }
 
     ICONINFO ii{};
     ii.fIcon    = TRUE;

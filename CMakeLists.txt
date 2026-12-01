@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(spindlr LANGUAGES CXX)
+project(spindlr VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +19,11 @@ if(MSVC)
         NOMINMAX
         WIN32_LEAN_AND_MEAN
         _CRT_SECURE_NO_WARNINGS
+        SPINDLR_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+        SPINDLR_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+        SPINDLR_VERSION_PATCH=${PROJECT_VERSION_PATCH}
+        SPINDLR_VERSION_STR="${PROJECT_VERSION}"
+        SPINDLR_VERSION_WSTR=L"${PROJECT_VERSION}"
     )
 endif()
 
@@ -43,6 +48,8 @@ set(SPINDLR_HEADERS
     src/Config.h
     src/Notifier.h
     src/DarkMode.h
+    src/Format.h
+    src/ResourceIds.h
 )
 
 set(SPINDLR_RESOURCES
@@ -61,7 +68,6 @@ target_link_libraries(spindlr PRIVATE
     pdh
     comctl32
     shell32
-    gdiplus
     advapi32
     user32
     gdi32
@@ -71,14 +77,16 @@ target_link_libraries(spindlr PRIVATE
     uxtheme
 )
 
-# Subsystem already set by WIN32 above; ensure entry point is wWinMain.
 if(MSVC)
-    set_target_properties(spindlr PROPERTIES
-        LINK_FLAGS "/ENTRY:wWinMainCRTStartup /MANIFEST:NO"
+    target_compile_options(spindlr PRIVATE $<$<CONFIG:Release>:/GL>)
+    target_link_options(spindlr PRIVATE
+        /ENTRY:wWinMainCRTStartup
+        /MANIFEST:NO
+        $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF>
     )
 endif()
 
-# ---- Optional smoke-test console exe for the PDH layer ----
+# ---- Optional test executables ----
 option(SPINDLR_BUILD_TESTS "Build standalone test executables" ON)
 
 if(SPINDLR_BUILD_TESTS)
@@ -86,7 +94,23 @@ if(SPINDLR_BUILD_TESTS)
         tests/pdh_smoke.cpp
         src/DiskCounters.cpp
         src/DiskCounters.h
+        src/Format.h
     )
     target_include_directories(spindlr_pdhtest PRIVATE src)
     target_link_libraries(spindlr_pdhtest PRIVATE pdh)
+
+    add_executable(spindlr_unittests
+        tests/unit_tests.cpp
+        src/Config.cpp
+        src/Config.h
+        src/DiskCounters.cpp
+        src/DiskCounters.h
+        src/Notifier.cpp
+        src/Notifier.h
+        src/TrayIcon.cpp
+        src/TrayIcon.h
+        src/Format.h
+    )
+    target_include_directories(spindlr_unittests PRIVATE src)
+    target_link_libraries(spindlr_unittests PRIVATE pdh shell32 advapi32 ole32 user32)
 endif()

@@ -1,7 +1,7 @@
 // Programmatically generated tray icons.
 //
-// Renders two simple icons at runtime so we don't need to ship .ico files
-// for the v0.1 build. Designed to read like a classic disk activity LED:
+// Renders two simple icons at runtime at the native taskbar DPI size.
+// Designed to read like a classic disk activity LED:
 //   - Idle:   thin dim gray ring with a transparent center ("light off").
 //   - Active: bright amber filled disc with a darker rim ("light on").
 //

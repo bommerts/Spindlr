@@ -1,8 +1,8 @@
 #pragma once
 
-// INI-backed configuration in %APPDATA%\Spindlr\config.ini, plus an autostart
-// toggle in HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
-// Implementation deferred to Phase 6.
+// INI-backed configuration stored in %APPDATA%\Spindlr\config.ini (or beside
+// spindlr.exe when running in portable mode), plus an autostart toggle in
+// HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
 
 #include <string>
 
@@ -20,7 +20,7 @@ enum class Theme : int {
 struct Settings {
     // Flash
     bool   flashEnabled        = true;
-    double flashThresholdBps   = 0.0;       // 0 == any activity
+    double flashThresholdBps   = 0.0;                 // 0 == any activity
     // Notifications
     bool   notifyEnabled       = true;
     double notifyThresholdBps  = 100.0 * 1024 * 1024; // 100 MB/s
@@ -32,19 +32,31 @@ struct Settings {
     Theme  theme               = Theme::System;
 };
 
+// Clamp all settings fields to valid, bounded ranges.
+void ClampSettings(Settings& s);
+
 class Config {
 public:
+    Config() = default;
+    explicit Config(std::wstring iniPathOverride);
+
     bool Load();
     bool Save() const;
 
     bool ApplyAutostart(bool enabled) const;
+    bool QueryAutostart() const;
 
     Settings& Get()                   { return settings_; }
     const Settings& Get() const       { return settings_; }
+    const std::wstring& IniPath() const;
+    bool IsPortableMode() const       { return portableMode_; }
 
 private:
-    Settings settings_;
-    std::wstring IniPath() const;
+    void ResolveIniPath() const;
+
+    Settings             settings_;
+    mutable std::wstring iniPath_;
+    mutable bool         portableMode_ = false;
 };
 
 } // namespace spindlr

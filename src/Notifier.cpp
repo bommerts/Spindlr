@@ -2,6 +2,7 @@
 
 #include "Config.h"
 #include "DiskCounters.h"
+#include "Format.h"
 #include "TrayIcon.h"
 
 #include <algorithm>
@@ -10,55 +11,81 @@
 namespace spindlr {
 
 Notifier::Notifier(DiskCounters& counters, TrayIcon& tray, const Settings& settings)
-    : counters_(counters), tray_(tray), settings_(settings) {}
+    : counters_(&counters),
+      settings_(settings),
+      notifyFn_([&tray](const std::wstring& title, const std::wstring& body) {
+          tray.ShowBalloon(title, body);
+      }) {}
+
+Notifier::Notifier(const Settings& settings, NotifyFn notifyFn)
+    : settings_(settings),
+      notifyFn_(std::move(notifyFn)) {}
+
+void Notifier::Reset() {
+    window_.clear();
+}
 
 void Notifier::Tick() {
-    if (!settings_.notifyEnabled) return;
-    if (settings_.notifyDurationSec <= 0) return;
+    if (!counters_) return;
+    static const std::wstring kEmpty;
+    const auto& procs = counters_->Processes();
+    const std::wstring& offender = procs.empty() ? kEmpty : procs[0].name;
+    Evaluate(counters_->SystemTotalBytesPerSec(), offender, std::chrono::steady_clock::now());
+}
 
-    const double total = counters_.SystemTotalBytesPerSec();
-    window_.push_back(total);
-    while (static_cast<int>(window_.size()) > settings_.notifyDurationSec) {
+bool Notifier::Evaluate(double totalBps, const std::wstring& topProcessName,
+                        std::chrono::steady_clock::time_point now) {
+    if (!settings_.notifyEnabled || settings_.notifyDurationSec <= 0) {
+        if (!window_.empty()) window_.clear();
+        return false;
+    }
+
+    const int intervalMs = std::clamp(settings_.sampleIntervalMs, 250, 10000);
+    const size_t targetSamples = std::clamp<size_t>(
+        static_cast<size_t>((settings_.notifyDurationSec * 1000 + intervalMs - 1) / intervalMs),
+        1, kMaxWindowSamples);
+
+    window_.push_back(totalBps);
+    while (window_.size() > targetSamples) {
         window_.pop_front();
     }
 
     // Need a full window before evaluating.
-    if (static_cast<int>(window_.size()) < settings_.notifyDurationSec) return;
+    if (window_.size() < targetSamples) return false;
 
     double sum = 0.0;
     for (double v : window_) sum += v;
-    const double avg = sum / window_.size();
+    const double avg = sum / static_cast<double>(window_.size());
 
-    if (avg < settings_.notifyThresholdBps) return;
+    if (avg < settings_.notifyThresholdBps) return false;
 
     // Cooldown.
-    using clock = std::chrono::steady_clock;
-    const auto now = clock::now();
-    if (lastNotification_.time_since_epoch().count() != 0) {
+    if (hasNotified_) {
         const auto elapsed =
             std::chrono::duration_cast<std::chrono::seconds>(now - lastNotification_).count();
-        if (elapsed < settings_.notifyCooldownSec) return;
+        if (elapsed < settings_.notifyCooldownSec) return false;
     }
 
-    // Identify the worst offender from the most recent process snapshot.
-    std::wstring offender;
-    auto top = counters_.TopProcesses(1);
-    if (!top.empty()) offender = top[0].name;
+    wchar_t rateBuf[64];
+    FormatRateBuf(avg, rateBuf, _countof(rateBuf));
 
-    const double avgMB = avg / (1024.0 * 1024.0);
     wchar_t body[256];
-    if (!offender.empty()) {
+    if (!topProcessName.empty()) {
         swprintf_s(body,
-                   L"Sustained disk I/O: %.1f MB/s over %d s\nTop process: %ls",
-                   avgMB, settings_.notifyDurationSec, offender.c_str());
+                   L"Sustained disk I/O: %ls over %d s\nTop process: %ls",
+                   rateBuf, settings_.notifyDurationSec, topProcessName.c_str());
     } else {
         swprintf_s(body,
-                   L"Sustained disk I/O: %.1f MB/s over %d s",
-                   avgMB, settings_.notifyDurationSec);
+                   L"Sustained disk I/O: %ls over %d s",
+                   rateBuf, settings_.notifyDurationSec);
     }
 
-    tray_.ShowBalloon(L"Spindlr — high disk activity", body);
+    if (notifyFn_) {
+        notifyFn_(L"Spindlr - High disk activity", body);
+    }
     lastNotification_ = now;
+    hasNotified_      = true;
+    return true;
 }
 
 } // namespace spindlr

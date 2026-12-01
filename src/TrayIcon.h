@@ -32,13 +32,17 @@ public:
     // WM_SPINDLR_TRAY messages for clicks/menu/etc.
     bool Add(HWND ownerWnd, HICON icon, const std::wstring& tooltip);
 
+    // Re-add the icon after Explorer restarts (TaskbarCreated broadcast).
+    bool Restore();
+
     // Replace the displayed icon (e.g. idle <-> active flash).
+    // No-op if the same icon is already active.
     bool SetIcon(HICON icon);
 
-    // Update the hover tooltip text.
+    // Update the hover tooltip text. No-op if unchanged.
     bool SetTooltip(const std::wstring& tooltip);
 
-    // Show a balloon notification (Phase 5).
+    // Show a balloon notification.
     bool ShowBalloon(const std::wstring& title, const std::wstring& body);
 
     // Remove the icon from the notification area.
@@ -49,7 +53,10 @@ public:
 
 private:
     NOTIFYICONDATAW data_{};
-    bool added_ = false;
+    std::wstring    lastTooltip_;
+    HICON           lastIcon_ = nullptr;
+    HWND            ownerWnd_ = nullptr;
+    bool            added_    = false;
 };
 
 } // namespace spindlr

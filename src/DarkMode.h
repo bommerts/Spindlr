@@ -8,8 +8,8 @@
 //     dropdown, edit borders, list view scrollbars)
 //
 // We deliberately avoid the undocumented uxtheme ordinals
-// (SetPreferredAppMode, AllowDarkModeForWindow, etc.) — they produce nicer
-// results on Windows 10, but they break across builds without warning.
+// (SetPreferredAppMode, AllowDarkModeForWindow, etc.): they can produce nicer
+// results on Windows 10, but they can break across builds without warning.
 
 #include <windows.h>
 
@@ -23,7 +23,7 @@ bool IsSystemDark();
 // Resolve a user theme preference to a concrete dark/light decision.
 bool ResolveDark(Theme theme);
 
-// Toggle the dark/light Mica/immersive title bar for a top-level window.
+// Toggle the dark/light immersive title bar for a top-level window.
 // No-op on builds where DWMWA_USE_IMMERSIVE_DARK_MODE is unsupported.
 void EnableDarkTitleBar(HWND hwnd, bool dark);
 

@@ -13,47 +13,55 @@ namespace {
 // DWMWA_USE_IMMERSIVE_DARK_MODE moved between attribute IDs during Win10's
 // life: 19 on early 1809+ builds, 20 from 20H1 onward. Try the modern value
 // first and fall back to the legacy one.
-constexpr DWORD kDwmaImmersiveDark      = 20;
+constexpr DWORD kDwmaImmersiveDark       = 20;
 constexpr DWORD kDwmaImmersiveDarkLegacy = 19;
 
-ThemeBrushes MakeBrushes(bool dark) {
-    ThemeBrushes t{};
-    if (dark) {
-        t.bgColor    = RGB(32,  32,  32);
-        t.ctlBgColor = RGB(45,  45,  48);
-        t.fg         = RGB(240, 240, 240);
-        t.subFg      = RGB(170, 170, 170);
-        t.border     = RGB(80,  80,  80);
-        t.accent     = RGB(0,   120, 215);
-    } else {
-        t.bgColor    = GetSysColor(COLOR_BTNFACE);
-        t.ctlBgColor = GetSysColor(COLOR_WINDOW);
-        t.fg         = GetSysColor(COLOR_BTNTEXT);
-        t.subFg      = RGB(95,  95,  95);
-        t.border     = RGB(173, 173, 173);
-        t.accent     = RGB(0,   120, 215);
+struct OwnedThemeBrushes {
+    ThemeBrushes brushes{};
+
+    explicit OwnedThemeBrushes(bool dark) {
+        if (dark) {
+            brushes.bgColor    = RGB(32,  32,  32);
+            brushes.ctlBgColor = RGB(45,  45,  48);
+            brushes.fg         = RGB(240, 240, 240);
+            brushes.subFg      = RGB(170, 170, 170);
+            brushes.border     = RGB(80,  80,  80);
+            brushes.accent     = RGB(0,   120, 215);
+        } else {
+            brushes.bgColor    = GetSysColor(COLOR_BTNFACE);
+            brushes.ctlBgColor = GetSysColor(COLOR_WINDOW);
+            brushes.fg         = GetSysColor(COLOR_BTNTEXT);
+            brushes.subFg      = RGB(95,  95,  95);
+            brushes.border     = RGB(173, 173, 173);
+            brushes.accent     = RGB(0,   120, 215);
+        }
+        brushes.bg    = CreateSolidBrush(brushes.bgColor);
+        brushes.ctlBg = CreateSolidBrush(brushes.ctlBgColor);
     }
-    t.bg    = CreateSolidBrush(t.bgColor);
-    t.ctlBg = CreateSolidBrush(t.ctlBgColor);
-    return t;
-}
+
+    ~OwnedThemeBrushes() {
+        if (brushes.bg)    DeleteObject(brushes.bg);
+        if (brushes.ctlBg) DeleteObject(brushes.ctlBg);
+    }
+
+    OwnedThemeBrushes(const OwnedThemeBrushes&) = delete;
+    OwnedThemeBrushes& operator=(const OwnedThemeBrushes&) = delete;
+};
 
 } // namespace
 
 bool IsSystemDark() {
-    HKEY key = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
-        return false;
-    }
     DWORD value = 1;
     DWORD size  = sizeof(value);
-    DWORD type  = 0;
-    LSTATUS rc = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type,
-                                  reinterpret_cast<BYTE*>(&value), &size);
-    RegCloseKey(key);
-    if (rc != ERROR_SUCCESS || type != REG_DWORD) return false;
+    LSTATUS rc = RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        L"AppsUseLightTheme",
+        RRF_RT_REG_DWORD,
+        nullptr,
+        &value,
+        &size);
+    if (rc != ERROR_SUCCESS) return false;
     return value == 0;
 }
 
@@ -79,11 +87,9 @@ void ApplyDarkExplorerTheme(HWND hwnd, bool dark) {
 }
 
 const ThemeBrushes& GetThemeBrushes(bool dark) {
-    // Built once on first use, kept for process lifetime. The OS reclaims
-    // GDI handles at process exit, so no destructor is needed.
-    static ThemeBrushes light = MakeBrushes(false);
-    static ThemeBrushes dark_ = MakeBrushes(true);
-    return dark ? dark_ : light;
+    static const OwnedThemeBrushes light(false);
+    static const OwnedThemeBrushes darkTheme(true);
+    return dark ? darkTheme.brushes : light.brushes;
 }
 
 } // namespace spindlr

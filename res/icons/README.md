@@ -1,9 +1,4 @@
-# Tray Icons (placeholder)
+# Icons
 
-Phase 3 will add two `.ico` files here:
-
-- `tray_idle.ico` — dim/gray icon shown when the disk is quiet.
-- `tray_active.ico` — bright/colored icon shown when the disk is busy.
-
-Each `.ico` should contain 16, 20, 24, and 32 px frames so the shell can pick
-the right size for the user's DPI scaling.
+- `spindlr.ico` - Multi-resolution application icon (16, 24, 32, 48, 64, 256 px) embedded in `spindlr.exe` and used by Explorer, shortcuts, Task Manager, Settings, and the installer.
+- Tray LED icons (idle hollow ring and active amber disc) are rendered procedurally at runtime by `src/IconFactory.cpp` at the native taskbar DPI size.

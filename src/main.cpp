@@ -1,124 +1,164 @@
-// Spindlr — disk activity tray utility
+// Spindlr - disk activity tray utility
 // Copyright (c) 2026 Joe Farrell. PolyForm Noncommercial 1.0.0.
 
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 
 #include "Config.h"
 #include "DiskCounters.h"
+#include "Format.h"
 #include "IconFactory.h"
 #include "Notifier.h"
 #include "PopupWindow.h"
+#include "ResourceIds.h"
 #include "SettingsDialog.h"
 #include "TrayIcon.h"
 
+#ifndef SPINDLR_VERSION_WSTR
+#define SPINDLR_VERSION_WSTR L"0.2.0"
+#endif
+
 namespace {
 
-constexpr wchar_t kAppName[]       = L"Spindlr";
-constexpr wchar_t kWindowClass[]   = L"SpindlrMessageWindow";
-constexpr wchar_t kSingleMutex[]   = L"Local\\Spindlr.SingleInstance.Mutex";
+constexpr wchar_t kAppName[]          = L"Spindlr";
+constexpr wchar_t kWindowClass[]      = L"SpindlrHiddenOwner";
+constexpr wchar_t kSingleMutex[]      = L"Local\\Spindlr.SingleInstance.Mutex";
 constexpr wchar_t kBroadcastMsgName[] = L"SpindlrShowPopupV1";
 
-// Resolved at startup; nonzero means "another instance asked us to show the popup".
-UINT g_broadcastMsg = 0;
+// Registered window messages for cross-instance wake-up and Explorer restart.
+UINT g_broadcastMsg      = 0;
+UINT g_taskbarCreatedMsg = 0;
 
 // Timer IDs.
-constexpr UINT_PTR kTimerSlow   = 1;        // 1 Hz: PDH sample, tooltip refresh.
-constexpr UINT     kTimerSlowMs = 1000;
-constexpr UINT_PTR kTimerFlash  = 2;        // 4 Hz: tray flash decision.
-constexpr UINT     kTimerFlashMs = 250;
-
-// Minimum time the active icon stays shown after activity is detected,
-// to prevent epileptic strobing on bursty workloads. At 250 ms/tick this
-// keeps the "lit" icon visible for ~750 ms after the last sampled burst,
-// which makes brief I/O bursts (a single 1 Hz PDH sample) actually
-// perceptible in the tray instead of flickering past unnoticed.
-constexpr int      kMinActiveTicks = 3;     // ticks of kTimerFlashMs
+constexpr UINT_PTR kTimerSample    = 1; // Periodic PDH sampling + tooltip + notifier.
+constexpr UINT_PTR kTimerFlashHold = 2; // One-shot hold-off timer to return icon to idle.
+constexpr UINT     kFlashHoldMs    = 750;
+constexpr int      kInitRetryTicks = 5;
 
 struct AppState {
-    HINSTANCE                          hInstance = nullptr;
-    spindlr::Config                    config;
+    HINSTANCE                              hInstance = nullptr;
+    spindlr::Config                        config;
     std::unique_ptr<spindlr::DiskCounters> counters;
-    std::unique_ptr<spindlr::TrayIcon> tray;
-    std::unique_ptr<spindlr::PopupWindow> popup;
-    std::unique_ptr<spindlr::Notifier> notifier;
-    HICON                              iconIdle      = nullptr;
-    HICON                              iconActive    = nullptr;
-    bool                               showingActive = false;
-    int                                activeHoldTicks = 0;
-    // Fast-path activity counter, updated independently of the 1 Hz PDH sample
-    // by reading the most recent ring-buffer value.
+    std::unique_ptr<spindlr::TrayIcon>     tray;
+    std::unique_ptr<spindlr::PopupWindow>  popup;
+    std::unique_ptr<spindlr::Notifier>     notifier;
+    HICON                                  iconIdle        = nullptr;
+    HICON                                  iconActive      = nullptr;
+    bool                                   showingActive   = false;
+    bool                                   holdTimerActive = false;
+    int                                    initRetryCount  = 0;
 };
 
 AppState* g_app = nullptr;
 
-// Format a bytes/sec value as a short human-readable string (e.g. "12.3 MB/s").
-std::wstring FormatRate(double bps) {
-    const wchar_t* unit = L"B/s";
-    double v = bps;
-    if (v >= 1024.0 * 1024.0 * 1024.0) { v /= 1024.0 * 1024.0 * 1024.0; unit = L"GB/s"; }
-    else if (v >= 1024.0 * 1024.0)     { v /= 1024.0 * 1024.0;          unit = L"MB/s"; }
-    else if (v >= 1024.0)              { v /= 1024.0;                   unit = L"KB/s"; }
-    wchar_t buf[64];
-    if (v >= 100.0)      swprintf_s(buf, L"%.0f %s", v, unit);
-    else if (v >= 10.0)  swprintf_s(buf, L"%.1f %s", v, unit);
-    else                 swprintf_s(buf, L"%.2f %s", v, unit);
-    return buf;
+void UpdateFlashIcon(HWND hwnd, bool active) {
+    if (!g_app || !g_app->tray) return;
+
+    if (active) {
+        if (g_app->holdTimerActive) {
+            KillTimer(hwnd, kTimerFlashHold);
+            g_app->holdTimerActive = false;
+        }
+        if (!g_app->showingActive) {
+            g_app->tray->SetIcon(g_app->iconActive);
+            g_app->showingActive = true;
+        }
+    } else if (g_app->showingActive) {
+        const auto& s = g_app->config.Get();
+        if (!s.flashEnabled) {
+            // Immediately return to idle when flash is disabled in Settings.
+            if (g_app->holdTimerActive) {
+                KillTimer(hwnd, kTimerFlashHold);
+                g_app->holdTimerActive = false;
+            }
+            g_app->tray->SetIcon(g_app->iconIdle);
+            g_app->showingActive = false;
+        } else if (!g_app->holdTimerActive) {
+            // Keep the lit icon visible briefly so single-tick bursts stay perceptible.
+            SetTimer(hwnd, kTimerFlashHold, kFlashHoldMs, nullptr);
+            g_app->holdTimerActive = true;
+        }
+    }
 }
 
 void ShowAbout(HWND owner) {
     MessageBoxW(owner,
-                L"Spindlr — see what's hitting your disk.\n\n"
-                L"© 2026 Joe Farrell\nLicensed under PolyForm Noncommercial 1.0.0.",
+                L"Spindlr v" SPINDLR_VERSION_WSTR L" - see what's hitting your disk.\n\n"
+                L"Copyright (c) 2026 Joe Farrell\n"
+                L"Licensed under PolyForm Noncommercial 1.0.0.",
                 L"About Spindlr",
                 MB_OK | MB_ICONINFORMATION);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_broadcastMsg && msg == g_broadcastMsg) {
-        if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd);
+        if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd, false);
         return 0;
     }
+    if (g_taskbarCreatedMsg && msg == g_taskbarCreatedMsg) {
+        // Explorer restarted: restore the tray icon automatically.
+        if (g_app && g_app->tray) g_app->tray->Restore();
+        return 0;
+    }
+
     switch (msg) {
     case WM_TIMER:
-        if (wParam == kTimerSlow && g_app && g_app->counters) {
-            g_app->counters->Sample();
-            const double total = g_app->counters->SystemTotalBytesPerSec();
-            std::wstring tip = L"Spindlr — " + FormatRate(total);
-            if (g_app->tray) g_app->tray->SetTooltip(tip);
-            if (g_app->notifier) g_app->notifier->Tick();
-        } else if (wParam == kTimerFlash && g_app && g_app->tray && g_app->counters) {
-            const auto& s = g_app->config.Get();
-            const double total = g_app->counters->SystemTotalBytesPerSec();
-            const bool active = s.flashEnabled && (total > s.flashThresholdBps);
-
-            if (active) {
-                g_app->activeHoldTicks = kMinActiveTicks;
-                if (!g_app->showingActive) {
-                    g_app->tray->SetIcon(g_app->iconActive);
-                    g_app->showingActive = true;
+        if (wParam == kTimerSample && g_app && g_app->counters) {
+            if (!g_app->counters->IsInitialized()) {
+                if (++g_app->initRetryCount >= kInitRetryTicks) {
+                    g_app->initRetryCount = 0;
+                    g_app->counters->Initialize();
                 }
-            } else if (g_app->activeHoldTicks > 0) {
-                --g_app->activeHoldTicks;
-            } else if (g_app->showingActive) {
+                return 0;
+            }
+
+            if (g_app->counters->Sample()) {
+                const double total = g_app->counters->SystemTotalBytesPerSec();
+                wchar_t rateBuf[64];
+                spindlr::FormatRateBuf(total, rateBuf, _countof(rateBuf));
+
+                wchar_t tipBuf[128];
+                swprintf_s(tipBuf, L"Spindlr - %ls", rateBuf);
+                if (g_app->tray) g_app->tray->SetTooltip(tipBuf);
+
+                const auto& s = g_app->config.Get();
+                const bool active = s.flashEnabled && (total > s.flashThresholdBps);
+                UpdateFlashIcon(hwnd, active);
+
+                if (g_app->popup)    g_app->popup->OnNewSample();
+                if (g_app->notifier) g_app->notifier->Tick();
+            }
+        } else if (wParam == kTimerFlashHold && g_app && g_app->tray) {
+            KillTimer(hwnd, kTimerFlashHold);
+            g_app->holdTimerActive = false;
+            if (g_app->showingActive) {
                 g_app->tray->SetIcon(g_app->iconIdle);
                 g_app->showingActive = false;
             }
         }
         return 0;
 
+    case WM_SETTINGCHANGE:
+        // Live-update popup when Windows Light/Dark mode toggles under Theme::System.
+        if (g_app && g_app->popup &&
+            g_app->config.Get().theme == spindlr::Theme::System &&
+            lParam && _wcsicmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0) {
+            g_app->popup->SetTheme(spindlr::Theme::System);
+        }
+        return 0;
+
     case spindlr::WM_SPINDLR_TRAY: {
-        // With NOTIFYICON_VERSION_4, LOWORD(lParam) is the notification event
-        // and HIWORD(lParam) is the icon ID.
+        // With NOTIFYICON_VERSION_4, LOWORD(lParam) is the notification event.
         const UINT event = LOWORD(lParam);
         switch (event) {
         case NIN_SELECT:
         case NIN_KEYSELECT:
-            if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd);
+            if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd, true);
             return 0;
         case WM_CONTEXTMENU:
             if (g_app && g_app->tray) g_app->tray->ShowContextMenu(hwnd);
@@ -130,34 +170,41 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_COMMAND: {
         switch (LOWORD(wParam)) {
         case spindlr::IDM_TRAY_SHOW:
-            if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd);
+            if (g_app && g_app->popup) g_app->popup->ShowNearTray(hwnd, false);
             return 0;
+
         case spindlr::IDM_TRAY_SETTINGS: {
             if (g_app) {
-                const spindlr::Theme prevTheme = g_app->config.Get().theme;
+                const int prevInterval = g_app->config.Get().sampleIntervalMs;
                 spindlr::SettingsDialog dlg(g_app->config);
-                // Live preview: while the dialog is open, push every theme
-                // pick straight into the popup so the change is visible
-                // immediately (instead of only after the user clicks OK).
                 dlg.SetThemeChangeCallback([](spindlr::Theme t) {
                     if (g_app && g_app->popup) g_app->popup->SetTheme(t);
                 });
                 dlg.Show(hwnd, g_app->hInstance);
-                const spindlr::Theme newTheme = g_app->config.Get().theme;
-                // If the user accepted, prevTheme/newTheme will have already
-                // been pushed live. If they cancelled, restore the popup to
-                // the saved theme so the live preview is reverted.
-                if (newTheme != prevTheme && g_app->popup) {
-                    g_app->popup->SetTheme(newTheme);
-                } else if (g_app->popup) {
+
+                // Apply saved theme (also reverts live preview if cancelled).
+                if (g_app->popup) {
                     g_app->popup->SetTheme(g_app->config.Get().theme);
+                }
+
+                // Immediately reflect flash toggle or interval change.
+                const auto& s = g_app->config.Get();
+                if (!s.flashEnabled) {
+                    UpdateFlashIcon(hwnd, false);
+                }
+                if (s.sampleIntervalMs != prevInterval) {
+                    SetTimer(hwnd, kTimerSample,
+                             static_cast<UINT>(std::clamp(s.sampleIntervalMs, 250, 10000)),
+                             nullptr);
                 }
             }
             return 0;
         }
+
         case spindlr::IDM_TRAY_ABOUT:
             ShowAbout(hwnd);
             return 0;
+
         case spindlr::IDM_TRAY_EXIT:
             DestroyWindow(hwnd);
             return 0;
@@ -169,10 +216,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return TRUE;
 
     case WM_ENDSESSION:
-        if (g_app && g_app->tray) g_app->tray->Remove();
+        if (wParam != FALSE && g_app && g_app->tray) {
+            g_app->tray->Remove();
+        }
         return 0;
 
     case WM_DESTROY:
+        KillTimer(hwnd, kTimerSample);
+        KillTimer(hwnd, kTimerFlashHold);
         if (g_app && g_app->tray) g_app->tray->Remove();
         PostQuitMessage(0);
         return 0;
@@ -180,28 +231,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-HWND CreateMessageWindow(HINSTANCE hInstance) {
+HWND CreateHiddenOwnerWindow(HINSTANCE hInstance) {
     WNDCLASSEXW wc{};
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = WndProc;
     wc.hInstance     = hInstance;
+    wc.hIcon         = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON));
     wc.lpszClassName = kWindowClass;
     if (!RegisterClassExW(&wc)) return nullptr;
 
-    // HWND_MESSAGE windows are invisible, receive messages only.
-    return CreateWindowExW(0, kWindowClass, kAppName, 0,
+    // Hidden top-level tool window (NOT HWND_MESSAGE) so it receives
+    // HWND_BROADCAST single-instance wake-up, TaskbarCreated, and WM_SETTINGCHANGE.
+    return CreateWindowExW(WS_EX_TOOLWINDOW, kWindowClass, kAppName,
+                           WS_OVERLAPPED,
                            0, 0, 0, 0,
-                           HWND_MESSAGE, nullptr, hInstance, nullptr);
+                           nullptr, nullptr, hInstance, nullptr);
 }
 
 } // namespace
 
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
+    g_broadcastMsg      = RegisterWindowMessageW(kBroadcastMsgName);
+    g_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
+
     // Single-instance guard.
-    g_broadcastMsg = RegisterWindowMessageW(kBroadcastMsgName);
     HANDLE mutex = CreateMutexW(nullptr, TRUE, kSingleMutex);
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
-        // Tell the running instance to surface its popup, then exit.
         if (g_broadcastMsg) {
             PostMessageW(HWND_BROADCAST, g_broadcastMsg, 0, 0);
         }
@@ -218,8 +273,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
 
     app.config.Load();
 
-    HWND msgWnd = CreateMessageWindow(hInstance);
-    if (!msgWnd) {
+    HWND ownerWnd = CreateHiddenOwnerWindow(hInstance);
+    if (!ownerWnd) {
         ReleaseMutex(mutex);
         CloseHandle(mutex);
         return 1;
@@ -232,15 +287,16 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.popup->Create(hInstance);
     app.popup->SetTheme(app.config.Get().theme);
 
-    // Phase 3: render the tray icons procedurally so we don't depend on .ico
-    // resources. 16 px is the default tray icon size; Windows will up-scale
-    // for higher DPI without much loss for these simple shapes.
-    app.iconIdle   = spindlr::CreateTrayIcon(spindlr::TrayIconStyle::Idle,   16);
-    app.iconActive = spindlr::CreateTrayIcon(spindlr::TrayIconStyle::Active, 16);
+    // Render procedural tray icons at native taskbar DPI size.
+    const int trayIconPx = (std::max)(16, GetSystemMetrics(SM_CXSMICON));
+    app.iconIdle   = spindlr::CreateTrayIcon(spindlr::TrayIconStyle::Idle,   trayIconPx);
+    app.iconActive = spindlr::CreateTrayIcon(spindlr::TrayIconStyle::Active, trayIconPx);
 
     app.tray = std::make_unique<spindlr::TrayIcon>();
-    if (!app.tray->Add(msgWnd, app.iconIdle, L"Spindlr — disk activity")) {
-        DestroyWindow(msgWnd);
+    if (!app.tray->Add(ownerWnd, app.iconIdle, L"Spindlr - disk activity")) {
+        DestroyWindow(ownerWnd);
+        if (app.iconIdle)   DestroyIcon(app.iconIdle);
+        if (app.iconActive) DestroyIcon(app.iconActive);
         ReleaseMutex(mutex);
         CloseHandle(mutex);
         return 1;
@@ -249,9 +305,9 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.notifier = std::make_unique<spindlr::Notifier>(
         *app.counters, *app.tray, app.config.Get());
 
-    // Start sampling and flash timers.
-    SetTimer(msgWnd, kTimerSlow,  kTimerSlowMs,  nullptr);
-    SetTimer(msgWnd, kTimerFlash, kTimerFlashMs, nullptr);
+    const UINT sampleMs = static_cast<UINT>(
+        std::clamp(app.config.Get().sampleIntervalMs, 250, 10000));
+    SetTimer(ownerWnd, kTimerSample, sampleMs, nullptr);
 
     MSG m{};
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
