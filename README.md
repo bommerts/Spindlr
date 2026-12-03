@@ -2,6 +2,8 @@
 
 A lightweight Windows tray utility that surfaces real-time disk I/O at a glance.
 
+![Spindlr popup showing live disk activity, 60-second sparkline, top processes, and per-disk throughput](docs/screenshot.png)
+
 - Tray icon flashes amber whenever the disk is busy (optional, configurable threshold)
 - Single-click reveals a popup with the top processes by disk I/O, a 60-second sparkline, and per-physical-disk breakdown
 - Optional balloon notifications when sustained high I/O is detected
