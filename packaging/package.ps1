@@ -17,17 +17,14 @@ try {
     Write-Host "Packaging Spindlr v$version..."
 
     if (-not $SkipBuild) {
-        cmake --preset msvc-x64-release
+        cmake --preset msvc-x64-release -DSPINDLR_BUILD_TESTS=ON
         if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
         cmake --build --preset msvc-x64-release
         if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
 
-        $unitTests = Join-Path $repoRoot "build\msvc-x64-release\Release\spindlr_unittests.exe"
-        if (Test-Path $unitTests) {
-            & $unitTests
-            if ($LASTEXITCODE -ne 0) { throw "Unit tests failed" }
-        }
+        ctest --test-dir build\msvc-x64-release -C Release --no-tests=error --output-on-failure
+        if ($LASTEXITCODE -ne 0) { throw "Release tests failed" }
     }
 
     $exePath = Join-Path $repoRoot "build\msvc-x64-release\Release\spindlr.exe"
@@ -35,27 +32,37 @@ try {
         throw "Built executable not found at $exePath"
     }
 
-    $distDir = Join-Path $repoRoot "dist"
-    if (Test-Path $distDir) {
-        Remove-Item -Recurse -Force $distDir
+    if ((Get-Item -LiteralPath $exePath).VersionInfo.ProductVersion -ne "$version.0") {
+        throw "Executable version does not match the project version"
     }
-    New-Item -ItemType Directory -Path $distDir | Out-Null
+
+    # Preserve previous releases and any unrelated files in dist.
+    $distDir = Join-Path $repoRoot "dist"
+    New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
     # 1. Single-file portable executable
     $portableExe = Join-Path $distDir "Spindlr-$version-x64-Portable.exe"
     Copy-Item $exePath $portableExe
 
     # 2. Portable ZIP (includes portable.flag so config.ini is kept alongside spindlr.exe)
-    $stageDir = Join-Path $distDir "stage_portable"
-    New-Item -ItemType Directory -Path $stageDir | Out-Null
-    Copy-Item $exePath (Join-Path $stageDir "spindlr.exe")
-    Copy-Item (Join-Path $repoRoot "LICENSE") (Join-Path $stageDir "LICENSE")
-    Copy-Item (Join-Path $repoRoot "README.md") (Join-Path $stageDir "README.md")
-    Set-Content -NoNewline -Path (Join-Path $stageDir "portable.flag") -Value "Keep Spindlr config.ini in this folder."
-
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $portableZip = Join-Path $distDir "Spindlr-$version-x64-Portable.zip"
-    Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $portableZip -CompressionLevel Optimal
-    Remove-Item -Recurse -Force $stageDir
+    $stream = [IO.File]::Create($portableZip)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $exePath, "spindlr.exe") | Out-Null
+            foreach ($name in @("LICENSE", "README.md", "docs/screenshot.png")) {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $repoRoot $name), $name) | Out-Null
+            }
+            $zip.CreateEntry("portable.flag") | Out-Null
+        } finally {
+            $zip.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
+    }
 
     # 3. Inno Setup installer executable
     $isccCandidates = @(@(
@@ -73,7 +80,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup build failed" }
 
     # 4. SHA-256 checksums
-    $artifacts = Get-ChildItem -Path $distDir -File | Sort-Object Name
+    $installer = Join-Path $distDir "Spindlr-$version-x64-Setup.exe"
+    $artifacts = Get-Item -LiteralPath $portableExe, $portableZip, $installer | Sort-Object Name
     $hashLines = foreach ($f in $artifacts) {
         $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
         "$h  $($f.Name)"
@@ -82,7 +90,7 @@ try {
     Set-Content -Encoding Ascii -Path $sumsPath -Value $hashLines
 
     Write-Host "`nRelease artifacts built in ${distDir}:"
-    Get-ChildItem -Path $distDir -File | Select-Object Name, Length | Format-Table -AutoSize
+    $artifacts | Select-Object Name, Length | Format-Table -AutoSize
 }
 finally {
     Pop-Location

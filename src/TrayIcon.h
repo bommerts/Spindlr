@@ -22,7 +22,7 @@ enum TrayMenuCommand : UINT {
 // lifetime of the object; ensures the icon is removed on destruction.
 class TrayIcon {
 public:
-    TrayIcon();
+    explicit TrayIcon(decltype(&Shell_NotifyIconW) notify = Shell_NotifyIconW) : notify_(notify) {}
     ~TrayIcon();
 
     TrayIcon(const TrayIcon&) = delete;
@@ -34,6 +34,7 @@ public:
 
     // Re-add the icon after Explorer restarts (TaskbarCreated broadcast).
     bool Restore();
+    void RetryIfMissing(ULONGLONG now = GetTickCount64());
 
     // Replace the displayed icon (e.g. idle <-> active flash).
     // No-op if the same icon is already active.
@@ -52,11 +53,10 @@ public:
     void ShowContextMenu(HWND ownerWnd);
 
 private:
+    decltype(&Shell_NotifyIconW) notify_;
     NOTIFYICONDATAW data_{};
-    std::wstring    lastTooltip_;
-    HICON           lastIcon_ = nullptr;
-    HWND            ownerWnd_ = nullptr;
-    bool            added_    = false;
+    ULONGLONG retryAfter_ = 0;
+    bool added_ = false;
 };
 
 } // namespace spindlr

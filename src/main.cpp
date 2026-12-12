@@ -20,7 +20,7 @@
 #include "TrayIcon.h"
 
 #ifndef SPINDLR_VERSION_WSTR
-#define SPINDLR_VERSION_WSTR L"0.2.0"
+#define SPINDLR_VERSION_WSTR L"0.2.1"
 #endif
 
 namespace {
@@ -109,6 +109,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
     case WM_TIMER:
         if (wParam == kTimerSample && g_app && g_app->counters) {
+            if (g_app->tray) g_app->tray->RetryIfMissing();
             if (!g_app->counters->IsInitialized()) {
                 if (++g_app->initRetryCount >= kInitRetryTicks) {
                     g_app->initRetryCount = 0;
@@ -117,7 +118,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
 
-            if (g_app->counters->Sample()) {
+            if (g_app->counters->Sample(g_app->config.Get().sampleIntervalMs)) {
                 const double total = g_app->counters->SystemTotalBytesPerSec();
                 wchar_t rateBuf[64];
                 spindlr::FormatRateBuf(total, rateBuf, _countof(rateBuf));
@@ -129,10 +130,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 const auto& s = g_app->config.Get();
                 const bool active = s.flashEnabled && (total > s.flashThresholdBps);
                 UpdateFlashIcon(hwnd, active);
-
-                if (g_app->popup)    g_app->popup->OnNewSample();
-                if (g_app->notifier) g_app->notifier->Tick();
+            } else {
+                if (g_app->tray) g_app->tray->SetTooltip(L"Spindlr - disk data unavailable, retrying");
+                UpdateFlashIcon(hwnd, false);
             }
+            if (g_app->popup) g_app->popup->OnNewSample();
+            if (g_app->notifier) g_app->notifier->Tick();
         } else if (wParam == kTimerFlashHold && g_app && g_app->tray) {
             KillTimer(hwnd, kTimerFlashHold);
             g_app->holdTimerActive = false;
@@ -175,7 +178,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case spindlr::IDM_TRAY_SETTINGS: {
             if (g_app) {
-                const int prevInterval = g_app->config.Get().sampleIntervalMs;
+                const auto before = g_app->config.Get();
                 spindlr::SettingsDialog dlg(g_app->config);
                 dlg.SetThemeChangeCallback([](spindlr::Theme t) {
                     if (g_app && g_app->popup) g_app->popup->SetTheme(t);
@@ -192,7 +195,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 if (!s.flashEnabled) {
                     UpdateFlashIcon(hwnd, false);
                 }
-                if (s.sampleIntervalMs != prevInterval) {
+                if (s.notifyEnabled != before.notifyEnabled ||
+                    s.notifyThresholdBps != before.notifyThresholdBps ||
+                    s.notifyDurationSec != before.notifyDurationSec ||
+                    s.sampleIntervalMs != before.sampleIntervalMs) {
+                    g_app->notifier->Reset();
+                }
+                if (s.sampleIntervalMs != before.sampleIntervalMs) {
                     SetTimer(hwnd, kTimerSample,
                              static_cast<UINT>(std::clamp(s.sampleIntervalMs, 250, 10000)),
                              nullptr);
@@ -293,14 +302,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     app.iconActive = spindlr::CreateTrayIcon(spindlr::TrayIconStyle::Active, trayIconPx);
 
     app.tray = std::make_unique<spindlr::TrayIcon>();
-    if (!app.tray->Add(ownerWnd, app.iconIdle, L"Spindlr - disk activity")) {
-        DestroyWindow(ownerWnd);
-        if (app.iconIdle)   DestroyIcon(app.iconIdle);
-        if (app.iconActive) DestroyIcon(app.iconActive);
-        ReleaseMutex(mutex);
-        CloseHandle(mutex);
-        return 1;
-    }
+    app.tray->Add(ownerWnd, app.iconIdle, app.counters->IsInitialized()
+        ? L"Spindlr - measuring disk activity" : L"Spindlr - disk data unavailable, retrying");
 
     app.notifier = std::make_unique<spindlr::Notifier>(
         *app.counters, *app.tray, app.config.Get());

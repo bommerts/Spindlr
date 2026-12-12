@@ -4,6 +4,7 @@
 // spindlr.exe when running in portable mode), plus an autostart toggle in
 // HKCU\Software\Microsoft\Windows\CurrentVersion\Run.
 
+#include <optional>
 #include <string>
 
 namespace spindlr {
@@ -28,7 +29,6 @@ struct Settings {
     int    notifyCooldownSec   = 60;
     // General
     int    sampleIntervalMs    = 1000;
-    bool   autostart           = false;
     Theme  theme               = Theme::System;
 };
 
@@ -44,7 +44,8 @@ public:
     bool Save() const;
 
     bool ApplyAutostart(bool enabled) const;
-    bool QueryAutostart() const;
+    // No value means Windows could not report the current registration.
+    std::optional<bool> QueryAutostart() const;
 
     Settings& Get()                   { return settings_; }
     const Settings& Get() const       { return settings_; }

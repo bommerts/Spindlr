@@ -4,19 +4,11 @@
 
 namespace spindlr {
 
-TrayIcon::TrayIcon() {
-    data_.cbSize = sizeof(NOTIFYICONDATAW);
-}
-
 TrayIcon::~TrayIcon() {
     Remove();
 }
 
 bool TrayIcon::Add(HWND ownerWnd, HICON icon, const std::wstring& tooltip) {
-    ownerWnd_    = ownerWnd;
-    lastIcon_    = icon;
-    lastTooltip_ = tooltip;
-
     data_                  = {};
     data_.cbSize           = sizeof(NOTIFYICONDATAW);
     data_.hWnd             = ownerWnd;
@@ -27,58 +19,41 @@ bool TrayIcon::Add(HWND ownerWnd, HICON icon, const std::wstring& tooltip) {
     data_.uVersion         = NOTIFYICON_VERSION_4;
     wcsncpy_s(data_.szTip, _countof(data_.szTip), tooltip.c_str(), _TRUNCATE);
 
-    if (!Shell_NotifyIconW(NIM_ADD, &data_)) {
-        return false;
-    }
-    added_ = true;
-
-    // Opt into NOTIFYICON_VERSION_4 semantics (modern click handling).
-    Shell_NotifyIconW(NIM_SETVERSION, &data_);
-    return true;
+    return Restore();
 }
 
 bool TrayIcon::Restore() {
-    if (!ownerWnd_ || !lastIcon_) return false;
-    added_ = false;
-    return Add(ownerWnd_, lastIcon_, lastTooltip_);
+    // Explorer may be starting or may still own the previous registration.
+    added_ = (notify_(NIM_ADD, &data_) || notify_(NIM_MODIFY, &data_)) &&
+             notify_(NIM_SETVERSION, &data_);
+    if (!added_) retryAfter_ = GetTickCount64() + 3000;
+    return added_;
+}
+
+void TrayIcon::RetryIfMissing(ULONGLONG now) {
+    if (!added_ && data_.hWnd && now >= retryAfter_) Restore();
 }
 
 bool TrayIcon::SetIcon(HICON icon) {
-    if (!added_) return false;
-    if (icon == lastIcon_) return true;
-
-    NOTIFYICONDATAW mod{};
-    mod.cbSize = sizeof(mod);
-    mod.hWnd   = data_.hWnd;
-    mod.uID    = data_.uID;
-    mod.uFlags = NIF_ICON;
-    mod.hIcon  = icon;
-
-    if (Shell_NotifyIconW(NIM_MODIFY, &mod) != FALSE) {
-        lastIcon_   = icon;
-        data_.hIcon = icon;
-        return true;
+    if (icon == data_.hIcon) return added_;
+    data_.hIcon = icon;
+    if (added_) {
+        NOTIFYICONDATAW mod = data_;
+        mod.uFlags = NIF_ICON;
+        added_ = notify_(NIM_MODIFY, &mod) != FALSE;
     }
-    return false;
+    return added_;
 }
 
 bool TrayIcon::SetTooltip(const std::wstring& tooltip) {
-    if (!added_) return false;
-    if (tooltip == lastTooltip_) return true;
-
-    NOTIFYICONDATAW mod{};
-    mod.cbSize = sizeof(mod);
-    mod.hWnd   = data_.hWnd;
-    mod.uID    = data_.uID;
-    mod.uFlags = NIF_TIP | NIF_SHOWTIP;
-    wcsncpy_s(mod.szTip, _countof(mod.szTip), tooltip.c_str(), _TRUNCATE);
-
-    if (Shell_NotifyIconW(NIM_MODIFY, &mod) != FALSE) {
-        lastTooltip_ = tooltip;
-        wcsncpy_s(data_.szTip, _countof(data_.szTip), tooltip.c_str(), _TRUNCATE);
-        return true;
+    if (tooltip == data_.szTip) return added_;
+    wcsncpy_s(data_.szTip, _countof(data_.szTip), tooltip.c_str(), _TRUNCATE);
+    if (added_) {
+        NOTIFYICONDATAW mod = data_;
+        mod.uFlags = NIF_TIP | NIF_SHOWTIP;
+        added_ = notify_(NIM_MODIFY, &mod) != FALSE;
     }
-    return false;
+    return added_;
 }
 
 bool TrayIcon::ShowBalloon(const std::wstring& title, const std::wstring& body) {
@@ -92,16 +67,17 @@ bool TrayIcon::ShowBalloon(const std::wstring& title, const std::wstring& body) 
     mod.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
     wcsncpy_s(mod.szInfoTitle, _countof(mod.szInfoTitle), title.c_str(), _TRUNCATE);
     wcsncpy_s(mod.szInfo,      _countof(mod.szInfo),      body.c_str(),  _TRUNCATE);
-    return Shell_NotifyIconW(NIM_MODIFY, &mod) != FALSE;
+    return notify_(NIM_MODIFY, &mod) != FALSE;
 }
 
 void TrayIcon::Remove() {
-    if (!added_) return;
+    if (!data_.hWnd) return;
     NOTIFYICONDATAW del{};
     del.cbSize = sizeof(del);
     del.hWnd   = data_.hWnd;
     del.uID    = data_.uID;
-    Shell_NotifyIconW(NIM_DELETE, &del);
+    notify_(NIM_DELETE, &del);
+    data_.hWnd = nullptr;
     added_ = false;
 }
 

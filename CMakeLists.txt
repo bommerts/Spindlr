@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(spindlr VERSION 0.2.0 LANGUAGES CXX)
+project(spindlr VERSION 0.2.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -90,6 +90,7 @@ endif()
 option(SPINDLR_BUILD_TESTS "Build standalone test executables" ON)
 
 if(SPINDLR_BUILD_TESTS)
+    enable_testing()
     add_executable(spindlr_pdhtest
         tests/pdh_smoke.cpp
         src/DiskCounters.cpp
@@ -113,4 +114,7 @@ if(SPINDLR_BUILD_TESTS)
     )
     target_include_directories(spindlr_unittests PRIVATE src)
     target_link_libraries(spindlr_unittests PRIVATE pdh shell32 advapi32 ole32 user32)
+
+    add_test(NAME unit COMMAND spindlr_unittests)
+    add_test(NAME disk_sampling COMMAND spindlr_pdhtest --verify-process)
 endif()

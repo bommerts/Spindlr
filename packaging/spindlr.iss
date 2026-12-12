@@ -1,8 +1,8 @@
 ; Inno Setup 6 installer script for Spindlr
-; Build via: packaging\package.ps1 (or ISCC.exe /DAppVersion=0.2.0 packaging\spindlr.iss)
+; Build via: packaging\package.ps1 (or ISCC.exe /DAppVersion=0.2.1 packaging\spindlr.iss)
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.2.1"
 #endif
 
 [Setup]
@@ -47,6 +47,7 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Source: "..\build\msvc-x64-release\Release\spindlr.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\screenshot.png"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Spindlr"; Filename: "{app}\spindlr.exe"

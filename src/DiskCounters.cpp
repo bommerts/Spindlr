@@ -1,64 +1,59 @@
 #include "DiskCounters.h"
 
-#include <pdh.h>
 #include <pdhmsg.h>
+#include <winternl.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <cwchar>
-#include <cwctype>
-#include <limits>
-
-#pragma comment(lib, "pdh.lib")
 
 namespace spindlr {
 
 namespace {
 
-// English counter paths (safe on all Windows display languages via PdhAddEnglishCounterW).
-// The "Process V2" counter set (Windows 10 1709+) formats instance names as
-// "processname:pid", letting us extract the PID without an extra counter.
-constexpr wchar_t kPathProcReadBytes[]  = L"\\Process V2(*)\\IO Read Bytes/sec";
-constexpr wchar_t kPathProcWriteBytes[] = L"\\Process V2(*)\\IO Write Bytes/sec";
-constexpr wchar_t kPathDiskReadBytes[]  = L"\\PhysicalDisk(*)\\Disk Read Bytes/sec";
-constexpr wchar_t kPathDiskWriteBytes[] = L"\\PhysicalDisk(*)\\Disk Write Bytes/sec";
+constexpr wchar_t kReadPath[]  = L"\\PhysicalDisk(*)\\Disk Read Bytes/sec";
+constexpr wchar_t kWritePath[] = L"\\PhysicalDisk(*)\\Disk Write Bytes/sec";
+constexpr size_t kMaxPdhBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxProcessBytes = 64 * 1024 * 1024;
 
-constexpr size_t kInitialPdhBufBytes = 32 * 1024;
-constexpr int    kMaxConsecutiveFailures = 3;
+// On x64 Windows 10/11 the process extension follows the thread array.
+// Only use its disk-specific prefix. The normal process I/O fields also
+// include sockets and other devices. Treat unfamiliar layouts as unavailable.
+struct DiskTotals {
+    uint64_t read, written, reads, writes, flushes;
+};
 
-bool IEquals(std::wstring_view a, std::wstring_view b) {
-    if (a.size() != b.size()) return false;
-    return _wcsnicmp(a.data(), b.data(), a.size()) == 0;
+bool CaptureProcesses(std::vector<BYTE>& buffer, ULONG& used) {
+    using QueryFn = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+    static const auto query = std::bit_cast<QueryFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+    if (!query) return false;
+    if (buffer.empty()) buffer.resize(1024 * 1024);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const auto status = query(SystemProcessInformation, buffer.data(),
+                                  static_cast<ULONG>(buffer.size()), &used);
+        if (status == 0) return used > 0 && used <= buffer.size();
+        constexpr ULONG kLengthMismatch = 0xC0000004;
+        if (static_cast<ULONG>(status) != kLengthMismatch || used <= buffer.size() ||
+            used > kMaxProcessBytes) return false;
+        buffer.resize((std::min)(kMaxProcessBytes, static_cast<size_t>(used) + 256 * 1024));
+    }
+    return false;
 }
 
 } // namespace
 
-std::pair<std::wstring_view, unsigned int> SplitProcessInstance(std::wstring_view instance) {
-    const size_t colon = instance.rfind(L':');
-    if (colon == std::wstring_view::npos || colon + 1 >= instance.size()) {
-        return { instance, 0 };
+void RateHistory::Add(RateSample sample) {
+    if (sample.end <= sample.start) return;
+    if (!samples_.empty() && samples_.back().end != sample.start) Clear();
+    const auto cutoff = sample.end - kSpan;
+    while (!samples_.empty() && (samples_.front().end <= cutoff || samples_.size() >= kCapacity)) {
+        samples_.pop_front();
     }
-
-    uint64_t pid = 0;
-    for (size_t i = colon + 1; i < instance.size(); ++i) {
-        const wchar_t ch = instance[i];
-        if (ch < L'0' || ch > L'9') {
-            return { instance, 0 };
-        }
-        pid = pid * 10 + static_cast<uint64_t>(ch - L'0');
-        if (pid > (std::numeric_limits<unsigned int>::max)()) {
-            return { instance, 0 };
-        }
-    }
-    return { instance.substr(0, colon), static_cast<unsigned int>(pid) };
-}
-
-DiskCounters::DiskCounters() {
-    history_.reserve(kHistoryCapacity);
-    pdhBuf_.resize(kInitialPdhBufBytes);
-    processes_.reserve(32);
-    disks_.reserve(8);
-    pidIndex_.reserve(32);
+    samples_.push_back(sample);
+    samples_.front().start = (std::max)(samples_.front().start, cutoff);
 }
 
 DiskCounters::~DiskCounters() {
@@ -66,212 +61,167 @@ DiskCounters::~DiskCounters() {
 }
 
 void DiskCounters::CloseQuery() {
-    if (query_) {
-        PdhCloseQuery(query_);
-        query_     = nullptr;
-        procRead_  = nullptr;
-        procWrite_ = nullptr;
-        diskRead_  = nullptr;
-        diskWrite_ = nullptr;
-    }
-    initialized_ = false;
+    if (query_) PdhCloseQuery(query_);
+    query_ = nullptr;
+    diskRead_ = diskWrite_ = nullptr;
+}
+
+void DiskCounters::Invalidate() {
+    disks_.clear();
+    history_.Clear();
+    previous_.clear();
+    processes_.clear();
+    processesAvailable_ = false;
 }
 
 bool DiskCounters::Initialize() {
     CloseQuery();
-    consecutiveFailures_ = 0;
-
-    if (PdhOpenQueryW(nullptr, 0, &query_) != ERROR_SUCCESS) {
-        return false;
-    }
-
-    auto add = [this](const wchar_t* path, PDH_HCOUNTER& out) -> bool {
-        return PdhAddEnglishCounterW(query_, path, 0, &out) == ERROR_SUCCESS;
-    };
-
-    if (!add(kPathProcReadBytes,  procRead_)  ||
-        !add(kPathProcWriteBytes, procWrite_) ||
-        !add(kPathDiskReadBytes,  diskRead_)  ||
-        !add(kPathDiskWriteBytes, diskWrite_)) {
+    Invalidate();
+    failures_ = 0;
+    if (PdhOpenQueryW(nullptr, 0, &query_) != ERROR_SUCCESS) return false;
+    if (PdhAddEnglishCounterW(query_, kReadPath, 0, &diskRead_) != ERROR_SUCCESS ||
+        PdhAddEnglishCounterW(query_, kWritePath, 0, &diskWrite_) != ERROR_SUCCESS ||
+        PdhCollectQueryData(query_) != ERROR_SUCCESS) {
         CloseQuery();
         return false;
     }
-
-    // Rate counters need two samples to produce a value. Burn the first.
-    if (PdhCollectQueryData(query_) != ERROR_SUCCESS) {
-        CloseQuery();
-        return false;
-    }
-
-    initialized_ = true;
+    lastCollection_ = std::chrono::steady_clock::now();
+    ReadProcesses(0.0); // Independent baseline. Process data is optional.
     return true;
 }
 
-template <typename Fn>
-bool DiskCounters::ForEachCounterValue(PDH_HCOUNTER counter, Fn&& fn) {
-    if (!counter) return false;
-
-    if (pdhBuf_.size() < kInitialPdhBufBytes) {
-        pdhBuf_.resize(kInitialPdhBufBytes);
-    }
-
-    DWORD itemCount = 0;
-    PDH_STATUS status = PDH_MORE_DATA;
-
-    // Fast path: reuse persistent buffer so steady-state ticks succeed on call 1.
-    // Retry up to 3 times if new processes spawn between sizing and read.
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        DWORD bufferSize = static_cast<DWORD>(pdhBuf_.size());
-        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhBuf_.data());
-
-        status = PdhGetFormattedCounterArrayW(
-            counter, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100,
-            &bufferSize, &itemCount, items);
-
-        if (status == ERROR_SUCCESS) {
-            break;
-        }
-        if (status == PDH_MORE_DATA && bufferSize > 0) {
-            // Add headroom to avoid bouncing on slight process-count growth.
-            pdhBuf_.resize(static_cast<size_t>(bufferSize) + 4096);
-            continue;
-        }
-        return false;
-    }
-
-    if (status != ERROR_SUCCESS) {
-        return false;
-    }
-
-    const auto* items = reinterpret_cast<const PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhBuf_.data());
-    for (DWORD i = 0; i < itemCount; ++i) {
-        const DWORD cstatus = items[i].FmtValue.CStatus;
-        if (cstatus != PDH_CSTATUS_VALID_DATA && cstatus != PDH_CSTATUS_NEW_DATA) {
-            continue;
-        }
-        const double v = items[i].FmtValue.doubleValue;
-        if (!std::isfinite(v) || v < 0.0) {
-            continue; // PDH can momentarily produce negative or non-finite values.
-        }
-        if (!items[i].szName || items[i].szName[0] == L'\0') {
-            continue;
-        }
-        fn(std::wstring_view(items[i].szName), v);
-    }
-    return true;
-}
-
-bool DiskCounters::Sample() {
-    if (!initialized_ || !query_) return false;
-
-    if (PdhCollectQueryData(query_) != ERROR_SUCCESS) {
-        if (++consecutiveFailures_ >= kMaxConsecutiveFailures) {
-            // Attempt to recover after sleep/resume or PDH counter refresh.
-            Initialize();
-        }
-        return false;
-    }
-    consecutiveFailures_ = 0;
-
-    // --- Per-process I/O ---
-    // Skip zero-rate instances right away: on a typical desktop with 250+
-    // processes, >90% have 0 B/s on any given second.
+bool DiskCounters::ReadProcesses(double elapsedSeconds) {
+    static_assert(sizeof(void*) == 8, "The process disk layout requires x64");
+    ULONG used = 0;
+    current_.clear();
     processes_.clear();
-    pidIndex_.clear();
+    if (!CaptureProcesses(processBuf_, used)) return false;
 
-    auto upsertProc = [this](std::wstring_view instance, double val, bool isRead) {
-        if (val <= 0.0) return;
-        if (IEquals(instance, L"_Total") || IEquals(instance, L"Idle")) return;
+    bool anyCounters = false;
+    for (size_t pos = 0; ; ) {
+        const BYTE* record = processBuf_.data() + pos;
+        const size_t remaining = used - pos;
+        if (remaining < sizeof(SYSTEM_PROCESS_INFORMATION)) return false;
+        const auto& p = *reinterpret_cast<const SYSTEM_PROCESS_INFORMATION*>(record);
+        const size_t length = p.NextEntryOffset ? p.NextEntryOffset : remaining;
+        const size_t offset = sizeof(p) + sizeof(SYSTEM_THREAD_INFORMATION) * p.NumberOfThreads;
+        if (length > remaining || length < offset + sizeof(DiskTotals) ||
+            p.NextEntryOffset % alignof(SYSTEM_PROCESS_INFORMATION) != 0) return false;
 
-        const auto [baseName, pid] = SplitProcessInstance(instance);
-        if (baseName.empty() || IEquals(baseName, L"Idle")) return;
+        if (p.UniqueProcessId && p.ImageName.Length) {
+            const auto nameOffset = reinterpret_cast<uintptr_t>(p.ImageName.Buffer) -
+                                    reinterpret_cast<uintptr_t>(record);
+            if (nameOffset < offset + sizeof(DiskTotals) || nameOffset > length ||
+                nameOffset % sizeof(wchar_t) || p.ImageName.Length % sizeof(wchar_t) ||
+                p.ImageName.Length > length - nameOffset) return false;
 
-        size_t idx = std::wstring_view::npos;
-        if (pid != 0) {
-            auto it = pidIndex_.find(pid);
-            if (it != pidIndex_.end()) {
-                idx = it->second;
-            }
-        } else {
-            for (size_t i = 0; i < processes_.size(); ++i) {
-                if (processes_[i].pid == 0 && processes_[i].name == baseName) {
-                    idx = i;
-                    break;
-                }
-            }
-        }
+            DiskTotals disk{};
+            std::memcpy(&disk, record + offset, sizeof(disk));
+            if ((disk.read && !disk.reads) || (disk.written && !disk.writes)) return false;
+            anyCounters |= disk.read != 0 || disk.written != 0;
+            const DWORD pid = HandleToULong(p.UniqueProcessId);
+            // Creation time in the x64 process header distinguishes reused PIDs.
+            uint64_t created = 0;
+            std::memcpy(&created, record + 0x20, sizeof(created));
+            current_.push_back({pid, created, disk.read, disk.written});
 
-        if (idx == std::wstring_view::npos) {
-            idx = processes_.size();
-            ProcessSample s;
-            s.name.assign(baseName.data(), baseName.size());
-            s.pid = pid;
-            processes_.push_back(std::move(s));
-            if (pid != 0) {
-                pidIndex_.emplace(pid, idx);
-            }
-        }
-
-        if (isRead) processes_[idx].readBytesPerSec  = val;
-        else        processes_[idx].writeBytesPerSec = val;
-    };
-
-    ForEachCounterValue(procRead_,  [&](std::wstring_view name, double v) { upsertProc(name, v, true); });
-    ForEachCounterValue(procWrite_, [&](std::wstring_view name, double v) { upsertProc(name, v, false); });
-
-    std::sort(processes_.begin(), processes_.end(),
-              [](const ProcessSample& a, const ProcessSample& b) {
-                  return a.totalBytesPerSec() > b.totalBytesPerSec();
-              });
-
-    // --- Per-disk I/O + system total ---
-    disks_.clear();
-    double total = 0.0;
-
-    auto upsertDisk = [this, &total](std::wstring_view instance, double val, bool isRead) {
-        if (IEquals(instance, L"_Total")) {
-            total += val;
-            return;
-        }
-        DiskSample* found = nullptr;
-        for (auto& d : disks_) {
-            if (d.instance == instance) {
-                found = &d;
-                break;
+            const auto old = std::lower_bound(previous_.begin(), previous_.end(), pid,
+                [](const ProcessTotals& t, DWORD id) { return t.pid < id; });
+            if (elapsedSeconds > 0 && old != previous_.end() && old->pid == pid &&
+                old->created == created && disk.read >= old->read && disk.written >= old->written &&
+                (disk.read != old->read || disk.written != old->written)) {
+                processes_.push_back({
+                    std::wstring(p.ImageName.Buffer, p.ImageName.Length / sizeof(wchar_t)), pid,
+                    static_cast<double>(disk.read - old->read) / elapsedSeconds,
+                    static_cast<double>(disk.written - old->written) / elapsedSeconds
+                });
             }
         }
-        if (!found) {
-            DiskSample d;
-            d.instance.assign(instance.data(), instance.size());
-            disks_.push_back(std::move(d));
-            found = &disks_.back();
-        }
-        if (isRead) found->readBytesPerSec  = val;
-        else        found->writeBytesPerSec = val;
-    };
-
-    ForEachCounterValue(diskRead_,  [&](std::wstring_view name, double v) { upsertDisk(name, v, true); });
-    ForEachCounterValue(diskWrite_, [&](std::wstring_view name, double v) { upsertDisk(name, v, false); });
-
-    std::sort(disks_.begin(), disks_.end(),
-              [](const DiskSample& a, const DiskSample& b) {
-                  return a.instance < b.instance;
-              });
-
-    systemTotal_ = total;
-    ++generation_;
-
-    // --- Bounded 60-sample history ---
-    if (history_.size() == kHistoryCapacity) {
-        history_.erase(history_.begin());
+        if (!p.NextEntryOffset) break;
+        pos += length;
     }
-    history_.push_back(systemTotal_);
+
+    if (!anyCounters) return false;
+    std::sort(current_.begin(), current_.end(),
+              [](const auto& a, const auto& b) { return a.pid < b.pid; });
+    std::sort(processes_.begin(), processes_.end(), [](const auto& a, const auto& b) {
+        return a.totalBytesPerSec() > b.totalBytesPerSec();
+    });
+    previous_.swap(current_);
     return true;
 }
 
-std::vector<ProcessSample> DiskCounters::TopProcesses(size_t n) const {
-    if (n >= processes_.size()) return processes_;
-    return std::vector<ProcessSample>(processes_.begin(), processes_.begin() + n);
+bool DiskCounters::ReadDisks(PDH_HCOUNTER counter, bool reading, double& total) {
+    DWORD count = 0;
+    DWORD size = static_cast<DWORD>(pdhBuf_.size());
+    auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhBuf_.data());
+    constexpr DWORD format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
+    auto status = PdhGetFormattedCounterArrayW(counter, format, &size, &count, items);
+    if (status == PDH_MORE_DATA || status == PDH_INVALID_ARGUMENT) {
+        // A short nonempty buffer does not reliably return the required size.
+        size = 0;
+        if (PdhGetFormattedCounterArrayW(counter, format, &size, &count, nullptr) != PDH_MORE_DATA ||
+            !size || size > kMaxPdhBytes) return false;
+        pdhBuf_.resize((std::min)(kMaxPdhBytes, static_cast<size_t>(size) + 4096));
+        size = static_cast<DWORD>(pdhBuf_.size());
+        items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(pdhBuf_.data());
+        status = PdhGetFormattedCounterArrayW(counter, format, &size, &count, items);
+    }
+    if (status != ERROR_SUCCESS || count < 2 || count > pdhBuf_.size() / sizeof(*items)) return false;
+
+    bool hasTotal = false;
+    for (DWORD i = 0; i < count; ++i) {
+        const auto& value = items[i].FmtValue;
+        const auto* name = items[i].szName;
+        if ((value.CStatus != PDH_CSTATUS_VALID_DATA && value.CStatus != PDH_CSTATUS_NEW_DATA) ||
+            !std::isfinite(value.doubleValue) || value.doubleValue < 0 || !name || !*name) return false;
+
+        if (_wcsicmp(name, L"_Total") == 0) {
+            if (hasTotal) return false;
+            hasTotal = true;
+            total += value.doubleValue;
+        } else if (reading) {
+            disks_.push_back({name, value.doubleValue, -1.0});
+        } else {
+            auto it = std::find_if(disks_.begin(), disks_.end(),
+                [name](const DiskSample& d) { return d.instance == name; });
+            if (it == disks_.end() || it->writeBytesPerSec >= 0) return false;
+            it->writeBytesPerSec = value.doubleValue;
+        }
+    }
+    return hasTotal && disks_.size() + 1 == count;
+}
+
+bool DiskCounters::Sample(int intervalMs) {
+    if (!query_) return false;
+    const auto start = lastCollection_;
+    const bool collected = PdhCollectQueryData(query_) == ERROR_SUCCESS;
+    const auto end = std::chrono::steady_clock::now();
+    const auto gapLimit = std::chrono::milliseconds(2 * std::clamp(intervalMs, 250, 10000) + 250);
+    // A failed collection breaks the baseline. The next successful
+    // collection only primes the counters, so no rate spans that gap.
+    lastCollection_ = collected ? end : SampleTime{};
+
+    disks_.clear();
+    double total = 0;
+    if (!collected || start == SampleTime{} || end <= start || end - start > gapLimit ||
+        !ReadDisks(diskRead_, true, total) || !ReadDisks(diskWrite_, false, total)) {
+        Invalidate();
+        if (++failures_ >= 3) Initialize();
+        return false;
+    }
+    failures_ = 0;
+    std::sort(disks_.begin(), disks_.end(), [](const DiskSample& a, const DiskSample& b) {
+        return a.instance < b.instance;
+    });
+    history_.Add({start, end, total});
+    const bool hadBaseline = !previous_.empty();
+    if (!ReadProcesses(std::chrono::duration<double>(end - start).count())) {
+        previous_.clear();
+        processes_.clear();
+    }
+    processesAvailable_ = hadBaseline && !previous_.empty();
+    return true;
 }
 
 } // namespace spindlr

@@ -58,6 +58,7 @@ constexpr int kBottomMargin  = 14;
 struct DialogState {
     Config*  config         = nullptr;
     Settings working;
+    std::optional<bool> initialAutostart;
     HFONT    font           = nullptr;
     HFONT    fontBold       = nullptr;
     HFONT    fontDesc       = nullptr;
@@ -79,9 +80,8 @@ struct DialogState {
     HWND hCancel          = nullptr;
 
     std::vector<HWND> descStatics;
-    std::vector<HWND> headerStatics;
+    std::vector<HWND> controls;
     std::vector<HWND> editControls;
-    std::vector<HWND> checkboxes;
 
     std::function<void(Theme)>* themeChangeCb = nullptr;
 
@@ -150,7 +150,8 @@ void PopulateFromWorking(DialogState& s) {
     SetEditDouble(s.hNotifyThreshold, s.working.notifyThresholdBps / (1024.0 * 1024.0));
     SetEditInt   (s.hNotifyDuration,  s.working.notifyDurationSec);
     SetEditInt   (s.hNotifyCooldown,  s.working.notifyCooldownSec);
-    SetCheckBox(s.hAutostart,       s.working.autostart);
+    SetCheckBox(s.hAutostart, s.initialAutostart.value_or(false));
+    EnableWindow(s.hAutostart, s.initialAutostart.has_value());
     SendMessageW(s.hTheme, CB_SETCURSEL,
                  static_cast<WPARAM>(static_cast<int>(s.working.theme)), 0);
     UpdateDependentEnabled(s);
@@ -165,7 +166,6 @@ void PullToWorking(DialogState& s) {
 
     s.working.notifyDurationSec  = GetEditInt(s.hNotifyDuration, s.working.notifyDurationSec);
     s.working.notifyCooldownSec  = GetEditInt(s.hNotifyCooldown, s.working.notifyCooldownSec);
-    s.working.autostart          = GetCheckBox(s.hAutostart);
 
     int themeIdx = static_cast<int>(SendMessageW(s.hTheme, CB_GETCURSEL, 0, 0));
     if (themeIdx < 0 || themeIdx > static_cast<int>(Theme::Dark)) {
@@ -185,60 +185,6 @@ HFONT CreateUiFont(int pointSize, bool bold, UINT dpi) {
     lf.lfQuality = CLEARTYPE_QUALITY;
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
     return CreateFontIndirectW(&lf);
-}
-
-HWND MakeStatic(HWND parent, const wchar_t* text, int x, int y, int w, int h, HFONT font) {
-    HWND ctl = CreateWindowExW(0, L"STATIC", text,
-                               WS_CHILD | WS_VISIBLE | SS_LEFT,
-                               x, y, w, h, parent, nullptr, nullptr, nullptr);
-    SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return ctl;
-}
-
-HWND MakeEdit(HWND parent, int id, int x, int y, int w, int h, HFONT font) {
-    HWND ctl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-                               x, y, w, h, parent,
-                               reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),
-                               nullptr, nullptr);
-    SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return ctl;
-}
-
-HWND MakeCheck(HWND parent, int id, const wchar_t* text, int x, int y, int w, int h, HFONT font) {
-    HWND ctl = CreateWindowExW(0, L"BUTTON", text,
-                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                               x, y, w, h, parent,
-                               reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),
-                               nullptr, nullptr);
-    SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return ctl;
-}
-
-HWND MakeButton(HWND parent, int id, const wchar_t* text,
-                int x, int y, int w, int h, HFONT font) {
-    HWND ctl = CreateWindowExW(0, L"BUTTON", text,
-                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                               x, y, w, h, parent,
-                               reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),
-                               nullptr, nullptr);
-    SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    return ctl;
-}
-
-HWND MakeCombo(HWND parent, int id, int x, int y, int w, int dropH, HFONT font,
-               std::initializer_list<const wchar_t*> items) {
-    HWND ctl = CreateWindowExW(0, WC_COMBOBOXW, L"",
-                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL |
-                               CBS_DROPDOWNLIST | CBS_HASSTRINGS,
-                               x, y, w, dropH, parent,
-                               reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),
-                               nullptr, nullptr);
-    SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
-    for (auto* it : items) {
-        SendMessageW(ctl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(it));
-    }
-    return ctl;
 }
 
 int MeasureWrappedHeight(HWND parent, HFONT font, const wchar_t* text, int width) {
@@ -261,15 +207,35 @@ struct RowBuilder {
     HFONT fontBold;
     HFONT fontDesc;
 
+    size_t next = 0;
+
     int S(int v) const { return s->Scale(v); }
+
+    // Reuse the same controls in layout order on a DPI change, preserving
+    // focus, check states, selections and partially typed values.
+    HWND Place(const wchar_t* type, int id, const wchar_t* text, DWORD style,
+               int x, int top, int w, int h, HFONT face, DWORD exStyle = 0) {
+        HWND ctl;
+        if (next < s->controls.size()) {
+            ctl = s->controls[next];
+            SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(face), FALSE);
+            SetWindowPos(ctl, nullptr, x, top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        } else {
+            ctl = CreateWindowExW(exStyle, type, text, WS_CHILD | WS_VISIBLE | style,
+                x, top, w, h, parent, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),
+                nullptr, nullptr);
+            SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(face), FALSE);
+            s->controls.push_back(ctl);
+        }
+        ++next;
+        return ctl;
+    }
 
     void Header(const wchar_t* text) {
         const int margin  = S(kMargin);
         const int clientW = S(kClientW);
         const int hdrH    = S(kHeaderH);
-        HWND h = MakeStatic(parent, text, margin, y,
-                            clientW - 2 * margin, hdrH, fontBold);
-        s->headerStatics.push_back(h);
+        Place(L"STATIC", 0, text, SS_LEFT, margin, y, clientW - 2 * margin, hdrH, fontBold);
         y += hdrH + S(kAfterHeader);
     }
 
@@ -277,10 +243,7 @@ struct RowBuilder {
 
     void Description(const wchar_t* text, int x, int width) {
         const int h = MeasureWrappedHeight(parent, fontDesc, text, width);
-        HWND ctl = CreateWindowExW(0, L"STATIC", text,
-            WS_CHILD | WS_VISIBLE | SS_LEFT,
-            x, y, width, h, parent, nullptr, nullptr, nullptr);
-        SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(fontDesc), TRUE);
+        HWND ctl = Place(L"STATIC", 0, text, SS_LEFT, x, y, width, h, fontDesc);
         s->descStatics.push_back(ctl);
         y += h + S(kAfterDescGap);
     }
@@ -290,10 +253,9 @@ struct RowBuilder {
         const int indent  = S(kIndent);
         const int clientW = S(kClientW);
         const int rowH    = S(kRowH);
-        HWND ctl = MakeCheck(parent, id, text,
+        HWND ctl = Place(L"BUTTON", id, text, WS_TABSTOP | BS_OWNERDRAW,
             margin + indent, y,
             clientW - 2 * margin - indent, rowH, font);
-        s->checkboxes.push_back(ctl);
         y += rowH + S(kRowToDescGap);
         const int dx = margin + indent + S(22);
         Description(desc, dx, clientW - margin - dx);
@@ -307,10 +269,10 @@ struct RowBuilder {
         const int labelW  = S(kLabelW);
         const int editW   = S(kEditW);
         const int rowH    = S(kRowH);
-        MakeStatic(parent, label,
+        Place(L"STATIC", 0, label, SS_LEFT,
             margin + indent, y + S(4), labelW, rowH - S(4), font);
-        HWND ctl = MakeEdit(parent, id,
-            margin + indent + labelW, y, editW, rowH, font);
+        HWND ctl = Place(L"EDIT", id, L"", WS_TABSTOP | ES_AUTOHSCROLL,
+            margin + indent + labelW, y, editW, rowH, font, WS_EX_CLIENTEDGE);
         s->editControls.push_back(ctl);
         y += rowH + S(kRowToDescGap);
         const int dx = margin + indent;
@@ -326,10 +288,14 @@ struct RowBuilder {
         const int labelW  = S(kLabelW);
         const int comboW  = S(kComboW);
         const int comboH  = S(kComboH);
-        MakeStatic(parent, label,
+        Place(L"STATIC", 0, label, SS_LEFT,
             margin + indent, y + S(5), labelW, comboH - S(4), font);
-        HWND ctl = MakeCombo(parent, id,
-            margin + indent + labelW, y, comboW, S(200), font, items);
+        HWND ctl = Place(WC_COMBOBOXW, id, L"",
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST | CBS_HASSTRINGS,
+            margin + indent + labelW, y, comboW, S(200), font);
+        if (SendMessageW(ctl, CB_GETCOUNT, 0, 0) == 0) {
+            for (auto* text : items) SendMessageW(ctl, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
+        }
         y += comboH + S(kRowToDescGap);
         const int dx = margin + indent;
         Description(desc, dx, clientW - margin - dx);
@@ -510,6 +476,90 @@ void RefreshThemeLive(HWND hwnd, DialogState& s) {
     RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
 }
 
+void LayoutDialog(HWND hwnd, DialogState* s, UINT dpi, const RECT* suggested) {
+    HFONT oldFont = s->font, oldBold = s->fontBold, oldDesc = s->fontDesc;
+    s->descStatics.clear();
+    s->editControls.clear();
+    s->dpi      = dpi ? dpi : 96;
+    s->font     = CreateUiFont(9,  false, s->dpi);
+    s->fontBold = CreateUiFont(10, true,  s->dpi);
+    s->fontDesc = CreateUiFont(8,  false, s->dpi);
+
+    RowBuilder b{ s, hwnd, s->Scale(kMargin), s->font, s->fontBold, s->fontDesc };
+
+    b.Header(L"Tray icon flash");
+    s->hFlashEnable = b.Checkbox(IDC_FLASH_ENABLE,
+        L"Flash tray icon when disk is busy",
+        L"Lights the tray icon amber whenever any disk read/write is happening.");
+    s->hFlashThreshold = b.LabeledEdit(IDC_FLASH_THRESHOLD,
+        L"Flash threshold (MB/s, 0 = any activity):",
+        L"Minimum system-wide I/O rate that triggers the flash. 0 flashes on any activity.");
+
+    b.SectionGap();
+    b.Header(L"Sustained-I/O notifications");
+    s->hNotifyEnable = b.Checkbox(IDC_NOTIFY_ENABLE,
+        L"Notify when disk is sustained-busy",
+        L"Shows a Windows balloon when sustained disk I/O exceeds the threshold below.");
+    s->hNotifyThreshold = b.LabeledEdit(IDC_NOTIFY_THRESHOLD,
+        L"Notify threshold (MB/s):",
+        L"Every reading must exceed this rate. Set 0 to count any disk activity.");
+    s->hNotifyDuration = b.LabeledEdit(IDC_NOTIFY_DURATION,
+        L"Sustained for at least (seconds):",
+        L"How long the rate must stay above the threshold before notifying.");
+    s->hNotifyCooldown = b.LabeledEdit(IDC_NOTIFY_COOLDOWN,
+        L"Cooldown between notifications (seconds):",
+        L"Minimum seconds before the same notification can fire again, to prevent spam.");
+
+    b.SectionGap();
+    b.Header(L"General");
+    s->hAutostart = b.Checkbox(IDC_AUTOSTART,
+        L"Start Spindlr when I sign in",
+        s->initialAutostart ? L"Adds Spindlr to your Windows startup so it launches automatically at logon."
+                            : L"Windows startup settings could not be read.");
+    s->hTheme = b.LabeledCombo(IDC_THEME,
+        L"Theme:",
+        L"Appearance for Spindlr's own windows. The tray icon and Windows balloons are unaffected.",
+        { L"Follow system", L"Light", L"Dark" });
+
+    const int clientW  = s->Scale(kClientW);
+    const int margin   = s->Scale(kMargin);
+    const int btnW     = s->Scale(kButtonW);
+    const int btnH     = s->Scale(kButtonH);
+    const int btnGap   = s->Scale(8);
+    const int by       = b.y + s->Scale(kButtonAreaPad);
+
+    s->hOk     = b.Place(L"BUTTON", IDC_OK, L"OK", WS_TABSTOP | BS_OWNERDRAW,
+        clientW - margin - 2 * btnW - btnGap, by, btnW, btnH, s->font);
+    s->hCancel = b.Place(L"BUTTON", IDC_CANCEL, L"Cancel", WS_TABSTOP | BS_OWNERDRAW,
+        clientW - margin - btnW,              by, btnW, btnH, s->font);
+
+    if (oldFont) DeleteObject(oldFont);
+    if (oldBold) DeleteObject(oldBold);
+    if (oldDesc) DeleteObject(oldDesc);
+
+    const int desiredClientH = by + btnH + s->Scale(kBottomMargin);
+    RECT outer{ 0, 0, clientW, desiredClientH };
+    const DWORD style   = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    AdjustWindowRectExForDpi(&outer, style, FALSE, exStyle, s->dpi);
+    const int winW = outer.right  - outer.left;
+    const int winH = outer.bottom - outer.top;
+
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMONITOR mon = suggested ? MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST)
+                             : MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    GetMonitorInfoW(mon, &mi);
+    const RECT& work = mi.rcWork;
+    const LONG x = suggested ? suggested->left : (work.left + work.right - winW) / 2;
+    const LONG y = suggested ? suggested->top : (work.top + work.bottom - winH) / 2;
+    const LONG wx = std::clamp(x, work.left, std::max(work.left, work.right - winW));
+    const LONG wy = std::clamp(y, work.top, std::max(work.top, work.bottom - winH));
+    SetWindowPos(hwnd, nullptr, wx, wy, winW, winH,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     DialogState* s = reinterpret_cast<DialogState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 
@@ -519,86 +569,20 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         s = reinterpret_cast<DialogState*>(cs->lpCreateParams);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(s));
 
-        UINT dpi = GetDpiForWindow(hwnd);
-        s->dpi      = dpi ? dpi : 96;
-        s->font     = CreateUiFont(9,  false, s->dpi);
-        s->fontBold = CreateUiFont(10, true,  s->dpi);
-        s->fontDesc = CreateUiFont(8,  false, s->dpi);
-        s->dark     = ResolveDark(s->working.theme);
-
-        RowBuilder b{ s, hwnd, s->Scale(kMargin), s->font, s->fontBold, s->fontDesc };
-
-        b.Header(L"Tray icon flash");
-        s->hFlashEnable = b.Checkbox(IDC_FLASH_ENABLE,
-            L"Flash tray icon when disk is busy",
-            L"Lights the tray icon amber whenever any disk read/write is happening.");
-        s->hFlashThreshold = b.LabeledEdit(IDC_FLASH_THRESHOLD,
-            L"Flash threshold (MB/s, 0 = any activity):",
-            L"Minimum system-wide I/O rate that triggers the flash. 0 flashes on any activity.");
-
-        b.SectionGap();
-        b.Header(L"Sustained-I/O notifications");
-        s->hNotifyEnable = b.Checkbox(IDC_NOTIFY_ENABLE,
-            L"Notify when disk is sustained-busy",
-            L"Shows a Windows balloon when sustained disk I/O exceeds the threshold below.");
-        s->hNotifyThreshold = b.LabeledEdit(IDC_NOTIFY_THRESHOLD,
-            L"Notify threshold (MB/s):",
-            L"Average I/O over the duration window that must be exceeded to fire a notification.");
-        s->hNotifyDuration = b.LabeledEdit(IDC_NOTIFY_DURATION,
-            L"Sustained for at least (seconds):",
-            L"How long the rate must stay above the threshold before notifying. Smooths brief spikes.");
-        s->hNotifyCooldown = b.LabeledEdit(IDC_NOTIFY_COOLDOWN,
-            L"Cooldown between notifications (seconds):",
-            L"Minimum seconds before the same notification can fire again, to prevent spam.");
-
-        b.SectionGap();
-        b.Header(L"General");
-        s->hAutostart = b.Checkbox(IDC_AUTOSTART,
-            L"Start Spindlr when I sign in",
-            L"Adds Spindlr to your Windows startup so it launches automatically at logon.");
-        s->hTheme = b.LabeledCombo(IDC_THEME,
-            L"Theme:",
-            L"Appearance for Spindlr's own windows. The tray icon and Windows balloons are unaffected.",
-            { L"Follow system", L"Light", L"Dark" });
-
-        const int clientW  = s->Scale(kClientW);
-        const int margin   = s->Scale(kMargin);
-        const int btnW     = s->Scale(kButtonW);
-        const int btnH     = s->Scale(kButtonH);
-        const int btnGap   = s->Scale(8);
-        const int by       = b.y + s->Scale(kButtonAreaPad);
-
-        s->hOk     = MakeButton(hwnd, IDC_OK,     L"OK",
-            clientW - margin - 2 * btnW - btnGap, by, btnW, btnH, s->font);
-        s->hCancel = MakeButton(hwnd, IDC_CANCEL, L"Cancel",
-            clientW - margin - btnW,              by, btnW, btnH, s->font);
-
+        s->dark = ResolveDark(s->working.theme);
+        LayoutDialog(hwnd, s, GetDpiForWindow(hwnd), nullptr);
         PopulateFromWorking(*s);
         ApplyThemeToControls(*s);
-
-        // Size the window cleanly around the DPI-scaled client area and center
-        // on the monitor where the user's cursor / owner resides.
-        const int desiredClientH = by + btnH + s->Scale(kBottomMargin);
-        RECT outer{ 0, 0, clientW, desiredClientH };
-        const DWORD style   = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
-        const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
-        AdjustWindowRectExForDpi(&outer, style, FALSE, exStyle, s->dpi);
-        const int winW = outer.right  - outer.left;
-        const int winH = outer.bottom - outer.top;
-
-        POINT pt{};
-        GetCursorPos(&pt);
-        HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{ sizeof(mi) };
-        GetMonitorInfoW(mon, &mi);
-        const int wx = (mi.rcWork.left + mi.rcWork.right  - winW) / 2;
-        const int wy = (mi.rcWork.top  + mi.rcWork.bottom - winH) / 2;
-        SetWindowPos(hwnd, nullptr, wx, wy, winW, winH,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-
         EnableDarkTitleBar(hwnd, s->dark);
         return 0;
     }
+
+    case WM_DPICHANGED:
+        if (s && s->hOk) {
+            LayoutDialog(hwnd, s, HIWORD(wParam), reinterpret_cast<const RECT*>(lParam));
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE);
+        }
+        return 0;
 
     case WM_SETTINGCHANGE:
         if (s && s->working.theme == Theme::System &&
@@ -674,11 +658,27 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
 
         switch (id) {
-        case IDC_OK:
+        case IDC_OK: {
             PullToWorking(*s);
+            Config pending = *s->config;
+            pending.Get() = s->working;
+            if (!pending.Save()) {
+                const std::wstring message = L"Could not save settings. Check that this folder is writable.\n\n" +
+                                             pending.IniPath();
+                MessageBoxW(hwnd, message.c_str(), L"Spindlr Settings", MB_OK | MB_ICONERROR);
+                return 0;
+            }
+            s->config->Get() = s->working;
+            const bool startup = GetCheckBox(s->hAutostart);
+            if (s->initialAutostart && startup != *s->initialAutostart &&
+                !pending.ApplyAutostart(startup)) {
+                MessageBoxW(hwnd, L"Windows could not confirm the startup change. Other settings were saved.",
+                            L"Spindlr Settings", MB_OK | MB_ICONWARNING);
+            }
             s->accepted = true;
             DestroyWindow(hwnd);
             return 0;
+        }
         case IDC_CANCEL:
             s->accepted = false;
             DestroyWindow(hwnd);
@@ -746,6 +746,7 @@ INT_PTR SettingsDialog::Show(HWND parent, HINSTANCE hInstance) {
     DialogState state;
     state.config        = &config_;
     state.working       = config_.Get();
+    state.initialAutostart = config_.QueryAutostart();
     state.hwndOwner     = parent;
     state.themeChangeCb = &themeChangeCb_;
 
@@ -797,15 +798,6 @@ INT_PTR SettingsDialog::Show(HWND parent, HINSTANCE hInstance) {
         }
     }
 
-    if (state.accepted) {
-        const Settings& old = config_.Get();
-        const bool autostartChanged = (old.autostart != state.working.autostart);
-        config_.Get() = state.working;
-        config_.Save();
-        if (autostartChanged) {
-            config_.ApplyAutostart(state.working.autostart);
-        }
-    }
     return state.accepted ? 1 : 0;
 }
 

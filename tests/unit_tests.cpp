@@ -1,9 +1,10 @@
-// Unit tests for Spindlr core logic (Format, DiskCounters parsing, Config, Notifier).
+// Unit tests for Spindlr core logic (Format, sampling, Config, Notifier).
 
 #include "Config.h"
 #include "DiskCounters.h"
 #include "Format.h"
 #include "Notifier.h"
+#include "TrayIcon.h"
 
 #include <windows.h>
 
@@ -40,48 +41,67 @@ void TestFormatRate() {
     EXPECT(spindlr::FormatRate(1.5 * 1024.0 * 1024.0 * 1024.0 * 1024.0) == L"1.50 TB/s");
 }
 
-void TestSplitProcessInstance() {
-    {
-        auto [name, pid] = spindlr::SplitProcessInstance(L"chrome:12345");
-        EXPECT(name == L"chrome");
-        EXPECT(pid == 12345u);
+void TestHistory() {
+    using namespace std::chrono;
+    for (int interval : {250, 500, 1000, 10000}) {
+        spindlr::RateHistory history;
+        auto t = spindlr::SampleTime{};
+        for (int i = 0; i < 400; ++i) {
+            const auto next = t + milliseconds(interval);
+            history.Add({t, next, static_cast<double>(i)});
+            t = next;
+        }
+        const auto& samples = history.Samples();
+        EXPECT(samples.size() == static_cast<size_t>(60000 / interval));
+        EXPECT(samples.front().start == t - seconds(60));
+        EXPECT(samples.back().end == t);
+        EXPECT(samples.back().rate == 399.0);
+        history.Add({t, t + milliseconds(123), 1.0});
+        EXPECT(samples.front().start == t + milliseconds(123) - seconds(60));
+        history.Add({t + seconds(5), t + seconds(6), 2.0});
+        EXPECT(samples.size() == 1);
     }
-    {
-        auto [name, pid] = spindlr::SplitProcessInstance(L"System:4");
-        EXPECT(name == L"System");
-        EXPECT(pid == 4u);
+}
+
+bool shellReady = false;
+std::wstring restoredTip;
+HICON restoredIcon = nullptr;
+BOOL WINAPI FakeShell(DWORD action, PNOTIFYICONDATAW data) {
+    if (!shellReady) return FALSE;
+    if (action == NIM_ADD) {
+        restoredTip = data->szTip;
+        restoredIcon = data->hIcon;
     }
-    {
-        auto [name, pid] = spindlr::SplitProcessInstance(L"NoPidHere");
-        EXPECT(name == L"NoPidHere");
-        EXPECT(pid == 0u);
-    }
-    {
-        // Trailing colon with non-digits should not strip name.
-        auto [name, pid] = spindlr::SplitProcessInstance(L"weird:abc");
-        EXPECT(name == L"weird:abc");
-        EXPECT(pid == 0u);
-    }
-    {
-        // Trailing colon with empty PID should not strip name.
-        auto [name, pid] = spindlr::SplitProcessInstance(L"weird:");
-        EXPECT(name == L"weird:");
-        EXPECT(pid == 0u);
-    }
-    {
-        // Overflowing PID should fall back safely.
-        auto [name, pid] = spindlr::SplitProcessInstance(L"big:99999999999999");
-        EXPECT(name == L"big:99999999999999");
-        EXPECT(pid == 0u);
-    }
+    return TRUE;
+}
+
+void TestTrayRecovery() {
+    spindlr::TrayIcon tray(FakeShell);
+    const auto owner = reinterpret_cast<HWND>(1);
+    const auto idle = reinterpret_cast<HICON>(2);
+    const auto active = reinterpret_cast<HICON>(3);
+    shellReady = true;
+    EXPECT(tray.Add(owner, idle, L"initial"));
+    shellReady = false;
+    EXPECT(!tray.Restore());
+    EXPECT(!tray.SetTooltip(L"new rate"));
+    EXPECT(!tray.SetIcon(active));
+    shellReady = true;
+    tray.RetryIfMissing(GetTickCount64() + 3500);
+    EXPECT(restoredTip == L"new rate");
+    EXPECT(restoredIcon == active);
 }
 
 void TestConfigRoundTripAndClamping() {
     wchar_t tempDir[MAX_PATH]{};
     DWORD n = GetTempPathW(_countof(tempDir), tempDir);
-    EXPECT(n > 0);
-    std::wstring iniPath = std::wstring(tempDir) + L"spindlr_unit_test_config.ini";
-    DeleteFileW(iniPath.c_str());
+    wchar_t tempFile[MAX_PATH]{};
+    if (!n || n >= MAX_PATH || !GetTempFileNameW(tempDir, L"spd", 0, tempFile)) {
+        EXPECT(false);
+        return;
+    }
+    const std::wstring iniPath(tempFile);
+    EXPECT(DeleteFileW(tempFile));
 
     // Save valid settings and reload.
     {
@@ -94,7 +114,6 @@ void TestConfigRoundTripAndClamping() {
         s.notifyDurationSec  = 25;
         s.notifyCooldownSec  = 120;
         s.sampleIntervalMs   = 500;
-        s.autostart          = true;
         s.theme              = spindlr::Theme::Dark;
         EXPECT(cfg.Save());
     }
@@ -109,8 +128,25 @@ void TestConfigRoundTripAndClamping() {
         EXPECT(s.notifyDurationSec == 25);
         EXPECT(s.notifyCooldownSec == 120);
         EXPECT(s.sampleIntervalMs == 500);
-        EXPECT(s.autostart == true);
         EXPECT(s.theme == spindlr::Theme::Dark);
+    }
+
+    // A failed replacement must leave the original settings readable.
+    {
+        spindlr::Config cfg(iniPath);
+        HANDLE lock = CreateFileW(tempFile, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        EXPECT(lock != INVALID_HANDLE_VALUE);
+        if (lock != INVALID_HANDLE_VALUE) {
+            EXPECT(!cfg.Save());
+            CloseHandle(lock);
+            EXPECT(cfg.Load());
+            EXPECT(cfg.Get().notifyDurationSec == 25);
+        }
+        // A previous INI startup flag must never override Windows.
+        EXPECT(WritePrivateProfileStringW(L"Spindlr", L"Autostart", L"1", tempFile));
+        EXPECT(cfg.Save());
+        EXPECT(GetPrivateProfileIntW(L"Spindlr", L"Autostart", 9, tempFile) == 9);
     }
 
     // Write out-of-range and malformed INI values and verify clamping/fallbacks.
@@ -136,53 +172,63 @@ void TestConfigRoundTripAndClamping() {
 }
 
 void TestNotifierWindowAndCooldown() {
+    using namespace std::chrono;
     spindlr::Settings settings;
-    settings.notifyEnabled      = true;
-    settings.notifyThresholdBps = 100.0 * 1024 * 1024; // 100 MB/s
-    settings.notifyDurationSec  = 3;
-    settings.notifyCooldownSec  = 10;
-    settings.sampleIntervalMs   = 1000;
-
-    int firedCount = 0;
+    settings.notifyThresholdBps = 100;
+    settings.notifyDurationSec = 3;
+    settings.notifyCooldownSec = 10;
+    int fired = 0;
+    bool delivered = true;
     std::wstring lastBody;
     spindlr::Notifier notifier(settings, [&](const std::wstring&, const std::wstring& body) {
-        ++firedCount;
         lastBody = body;
+        if (delivered) ++fired;
+        return delivered;
     });
+    auto sample = [&](int startMs, int endMs, double rate) {
+        return notifier.Evaluate({spindlr::SampleTime(milliseconds(startMs)),
+                                  spindlr::SampleTime(milliseconds(endMs)), rate}, L"backup.exe");
+    };
 
-    using clock = std::chrono::steady_clock;
-    auto t0 = clock::now();
-
-    // Needs 3 samples before firing.
-    EXPECT(!notifier.Evaluate(150.0 * 1024 * 1024, L"backup.exe", t0 + std::chrono::seconds(1)));
-    EXPECT(!notifier.Evaluate(150.0 * 1024 * 1024, L"backup.exe", t0 + std::chrono::seconds(2)));
-    EXPECT(notifier.Evaluate(150.0 * 1024 * 1024, L"backup.exe", t0 + std::chrono::seconds(3)));
-    EXPECT(firedCount == 1);
+    EXPECT(!sample(0, 1000, 10000)); // One spike is insufficient.
+    EXPECT(!sample(1000, 2000, 0));
+    EXPECT(!sample(2000, 3000, 100)); // Equality does not exceed the threshold.
+    EXPECT(!sample(3000, 4200, 150));
+    EXPECT(!sample(4200, 5999, 150));
+    EXPECT(sample(5999, 6000, 150));
+    EXPECT(fired == 1);
     EXPECT(lastBody.find(L"backup.exe") != std::wstring::npos);
+    for (int t = 6000; t < 15000; t += 1000) EXPECT(!sample(t, t + 1000, 200));
+    EXPECT(sample(15000, 16000, 200));
+    EXPECT(fired == 2);
 
-    // Within 10 s cooldown -> must not fire.
-    EXPECT(!notifier.Evaluate(200.0 * 1024 * 1024, L"backup.exe", t0 + std::chrono::seconds(8)));
-    EXPECT(firedCount == 1);
-
-    // After cooldown expires -> fires again.
-    EXPECT(notifier.Evaluate(200.0 * 1024 * 1024, L"backup.exe", t0 + std::chrono::seconds(14)));
-    EXPECT(firedCount == 2);
-
-    // Disabling clears stale history so re-enabling requires a fresh window.
+    // Gaps and explicit resets always require a fresh uninterrupted period.
+    EXPECT(!sample(30000, 31000, 150));
+    EXPECT(!sample(31000, 32000, 150));
+    notifier.Reset();
+    EXPECT(!sample(32000, 33000, 150));
     settings.notifyEnabled = false;
-    EXPECT(!notifier.Evaluate(500.0 * 1024 * 1024, L"x.exe", t0 + std::chrono::seconds(30)));
+    EXPECT(!sample(33000, 34000, 150));
     settings.notifyEnabled = true;
-    EXPECT(!notifier.Evaluate(500.0 * 1024 * 1024, L"x.exe", t0 + std::chrono::seconds(31)));
-    EXPECT(!notifier.Evaluate(500.0 * 1024 * 1024, L"x.exe", t0 + std::chrono::seconds(32)));
-    EXPECT(notifier.Evaluate(500.0 * 1024 * 1024, L"x.exe", t0 + std::chrono::seconds(33)));
-    EXPECT(firedCount == 3);
+    EXPECT(!sample(34000, 36000, 150));
+    delivered = false;
+    EXPECT(!sample(36000, 37000, 150));
+    delivered = true;
+    EXPECT(sample(37000, 38000, 150)); // Failed delivery did not start cooldown.
+
+    settings.notifyThresholdBps = 0;
+    settings.notifyCooldownSec = 0;
+    EXPECT(!sample(38000, 41000, 0));
+    EXPECT(sample(41000, 44000, 1));
+    EXPECT(fired == 4);
 }
 
 } // namespace
 
 int main() {
     TestFormatRate();
-    TestSplitProcessInstance();
+    TestHistory();
+    TestTrayRecovery();
     TestConfigRoundTripAndClamping();
     TestNotifierWindowAndCooldown();
 

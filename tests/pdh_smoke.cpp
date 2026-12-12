@@ -1,50 +1,101 @@
-// Standalone smoke test for spindlr::DiskCounters.
-// Builds as a separate console exe via the CMake `spindlr_pdhtest` target.
-//
-// Samples disk I/O for ~5 seconds and prints the system total plus the top 5
-// processes each second. Cross-check against Task Manager's Disk column.
-
+// Standalone disk sampling check. --verify-process also checks attribution
+// against a short write-through operation in a disposable temp file.
 #include "DiskCounters.h"
 #include "Format.h"
 
 #include <chrono>
 #include <cstdio>
+#include <string_view>
 #include <thread>
+#include <vector>
 
-int wmain() {
-    spindlr::DiskCounters c;
-    if (!c.Initialize()) {
-        std::wprintf(L"Initialize() failed\n");
+namespace {
+
+constexpr DWORD kBytes = 4 * 1024 * 1024;
+
+// Anonymous pipes contribute to ordinary process I/O counters but must
+// not show up as disk reads or writes.
+bool TransferInMemory() {
+    HANDLE reader = nullptr, writer = nullptr;
+    BYTE data[4096]{};
+    if (!CreatePipe(&reader, &writer, nullptr, sizeof(data))) return false;
+    DWORD transferred = 0;
+    while (transferred < kBytes) {
+        DWORD n = 0;
+        if (!WriteFile(writer, data, sizeof(data), &n, nullptr) || n != sizeof(data) ||
+            !ReadFile(reader, data, sizeof(data), &n, nullptr) || n != sizeof(data)) break;
+        transferred += n;
+    }
+    CloseHandle(writer);
+    CloseHandle(reader);
+    return transferred == kBytes;
+}
+
+bool WriteTestFile() {
+    wchar_t dir[MAX_PATH]{}, path[MAX_PATH]{};
+    const DWORD length = GetTempPathW(MAX_PATH, dir);
+    if (!length || length >= MAX_PATH || !GetTempFileNameW(dir, L"spd", 0, path)) return false;
+    HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        DeleteFileW(path);
+        return false;
+    }
+    std::vector<BYTE> data(kBytes, 0x5a);
+    DWORD written = 0;
+    const bool ok = WriteFile(file, data.data(), kBytes, &written, nullptr) && written == kBytes
+                    && FlushFileBuffers(file);
+    CloseHandle(file);
+    return ok;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    const bool verify = argc > 1 && std::wstring_view(argv[1]) == L"--verify-process";
+    spindlr::DiskCounters counters;
+    if (!counters.Initialize()) {
+        std::wprintf(L"Disk initialization failed\n");
         return 1;
     }
 
-    for (int tick = 0; tick < 5; ++tick) {
+    int valid = 0;
+    double attributed = 0, duringPipe = 0;
+    for (int tick = 1; tick <= 5; ++tick) {
+        if (verify && tick == 2 && !TransferInMemory()) {
+            std::wprintf(L"Could not complete the pipe transfer\n");
+            return 1;
+        }
+        if (verify && tick == 3 && !WriteTestFile()) {
+            std::wprintf(L"Could not write temporary test file\n");
+            return 1;
+        }
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        if (!c.Sample()) {
-            std::wprintf(L"tick %d: Sample() failed\n", tick + 1);
+        if (!counters.Sample() || !counters.HasSample() || counters.PerDiskTotals().empty()) {
+            std::wprintf(L"Sample %d failed\n", tick);
             continue;
         }
-
-        std::wprintf(L"\n--- tick %d ---\n", tick + 1);
-        std::wprintf(L"system total: %ls\n", spindlr::FormatRate(c.SystemTotalBytesPerSec()).c_str());
-
-        for (const auto& d : c.PerDiskTotals()) {
-            std::wprintf(L"  disk %-12ls  R=%-12ls  W=%-12ls\n",
-                         d.instance.c_str(),
-                         spindlr::FormatRate(d.readBytesPerSec).c_str(),
-                         spindlr::FormatRate(d.writeBytesPerSec).c_str());
+        if (verify && !counters.ProcessesAvailable()) {
+            std::wprintf(L"Process disk counters unavailable\n");
+            return 1;
         }
-
-        const auto top = c.TopProcesses(5);
-        if (top.empty()) {
-            std::wprintf(L"  (no process I/O this tick)\n");
-        } else {
-            for (const auto& p : top) {
-                std::wprintf(L"  %-32ls pid=%-6u total=%ls\n",
-                             p.name.c_str(), p.pid,
-                             spindlr::FormatRate(p.totalBytesPerSec()).c_str());
+        ++valid;
+        const auto& point = counters.History().back();
+        std::wprintf(L"Sample %d, %zu disks, %ls, process data %ls\n",
+                     tick, counters.PerDiskTotals().size(), spindlr::FormatRate(point.rate).c_str(),
+                     counters.ProcessesAvailable() ? L"available" : L"unavailable");
+        for (const auto& process : counters.Processes()) {
+            if (process.pid == GetCurrentProcessId()) {
+                const auto seconds = std::chrono::duration<double>(point.end - point.start).count();
+                if (tick == 2) duringPipe += process.totalBytesPerSec() * seconds;
+                if (tick == 3) attributed += process.writeBytesPerSec * seconds;
             }
         }
     }
-    return 0;
+    if (verify) {
+        std::wprintf(L"Disk I/O during pipe transfer: %.0f bytes, test file writes: %.0f bytes\n",
+                     duringPipe, attributed);
+    }
+    // Allow small unrelated filesystem activity and floating point roundoff.
+    return valid == 5 && (!verify || (duringPipe < kBytes && attributed + 1 >= kBytes)) ? 0 : 1;
 }

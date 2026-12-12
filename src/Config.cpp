@@ -142,10 +142,6 @@ bool Config::Load() {
     if (path.empty()) return false;
     const wchar_t* p = path.c_str();
 
-    // Default autostart to actual HKCU Run state so installer-configured
-    // startup is reflected accurately even before config.ini exists.
-    const int defaultAutostart = QueryAutostart() ? 1 : 0;
-
     settings_.flashEnabled       = GetPrivateProfileIntW(kSection, L"FlashEnabled",      settings_.flashEnabled ? 1 : 0,  p) != 0;
     settings_.flashThresholdBps  = ReadDouble(L"FlashThresholdBps",  settings_.flashThresholdBps,  p);
     settings_.notifyEnabled      = GetPrivateProfileIntW(kSection, L"NotifyEnabled",     settings_.notifyEnabled ? 1 : 0, p) != 0;
@@ -153,7 +149,6 @@ bool Config::Load() {
     settings_.notifyDurationSec  = GetPrivateProfileIntW(kSection, L"NotifyDurationSec", settings_.notifyDurationSec,     p);
     settings_.notifyCooldownSec  = GetPrivateProfileIntW(kSection, L"NotifyCooldownSec", settings_.notifyCooldownSec,     p);
     settings_.sampleIntervalMs   = GetPrivateProfileIntW(kSection, L"SampleIntervalMs",  settings_.sampleIntervalMs,      p);
-    settings_.autostart          = GetPrivateProfileIntW(kSection, L"Autostart",         defaultAutostart,                p) != 0;
 
     const int theme = GetPrivateProfileIntW(kSection, L"Theme", static_cast<int>(settings_.theme), p);
     settings_.theme = static_cast<Theme>(theme);
@@ -165,7 +160,17 @@ bool Config::Load() {
 bool Config::Save() const {
     const std::wstring& path = IniPath();
     if (path.empty()) return false;
-    const wchar_t* p = path.c_str();
+    // Stage all keys next to the destination so a failed write cannot
+    // leave a partially updated configuration behind.
+    const auto slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) return false;
+    wchar_t temp[MAX_PATH]{};
+    if (!GetTempFileNameW(path.substr(0, slash + 1).c_str(), L"spd", 0, temp)) return false;
+    if (!CopyFileW(path.c_str(), temp, FALSE) && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        DeleteFileW(temp);
+        return false;
+    }
+    const wchar_t* p = temp;
 
     Settings clamped = settings_;
     ClampSettings(clamped);
@@ -178,24 +183,42 @@ bool Config::Save() const {
     ok &= WriteInt   (L"NotifyDurationSec",  clamped.notifyDurationSec,            p);
     ok &= WriteInt   (L"NotifyCooldownSec",  clamped.notifyCooldownSec,            p);
     ok &= WriteInt   (L"SampleIntervalMs",   clamped.sampleIntervalMs,             p);
-    ok &= WriteInt   (L"Autostart",          clamped.autostart ? 1 : 0,            p);
+    ok &= WritePrivateProfileStringW(kSection, L"Autostart", nullptr, p) != FALSE;
     ok &= WriteInt   (L"Theme",              static_cast<int>(clamped.theme),      p);
-    return ok;
+    if (ok && MoveFileExW(temp, path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
+    }
+    SetFileAttributesW(temp, FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(temp);
+    return false;
 }
 
-bool Config::QueryAutostart() const {
-    DWORD type = 0;
-    DWORD size = 0;
+std::optional<bool> Config::QueryAutostart() const {
+    DWORD bytes = 0;
     LSTATUS rc = RegGetValueW(HKEY_CURRENT_USER, kAutorunKey, kAutorunValue,
-                              RRF_RT_REG_SZ, &type, nullptr, &size);
-    return rc == ERROR_SUCCESS && size > sizeof(wchar_t);
+                              RRF_RT_REG_SZ, nullptr, nullptr, &bytes);
+    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) return false;
+    if (rc != ERROR_SUCCESS || bytes > 65536) return std::nullopt;
+    std::vector<wchar_t> value(bytes / sizeof(wchar_t) + 1);
+    bytes = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+    rc = RegGetValueW(HKEY_CURRENT_USER, kAutorunKey, kAutorunValue, RRF_RT_REG_SZ,
+                      nullptr, value.data(), &bytes);
+    if (rc != ERROR_SUCCESS) return std::nullopt;
+    const auto exe = GetExecutablePath();
+    if (exe.empty()) return std::nullopt;
+    return !_wcsicmp(value.data(), exe.c_str()) ||
+           !_wcsicmp(value.data(), (L"\"" + exe + L"\"").c_str());
 }
 
 bool Config::ApplyAutostart(bool enabled) const {
-    HKEY key = nullptr;
-    LSTATUS rc = RegOpenKeyExW(HKEY_CURRENT_USER, kAutorunKey, 0, KEY_SET_VALUE, &key);
-    if (rc != ERROR_SUCCESS) return false;
+    const auto current = QueryAutostart();
+    if (!current) return false;
+    if (*current == enabled) return true;
 
+    HKEY key = nullptr;
+    LSTATUS rc = RegCreateKeyExW(HKEY_CURRENT_USER, kAutorunKey, 0, nullptr,
+                                 REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &key, nullptr);
+    if (rc != ERROR_SUCCESS) return false;
     bool ok = true;
     if (enabled) {
         const std::wstring exe = GetExecutablePath();
@@ -220,7 +243,7 @@ bool Config::ApplyAutostart(bool enabled) const {
         ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
     }
     RegCloseKey(key);
-    return ok;
+    return ok && QueryAutostart() == enabled;
 }
 
 } // namespace spindlr

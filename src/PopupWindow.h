@@ -2,7 +2,7 @@
 
 // Borderless popup that anchors above the tray icon and shows:
 //   - Header: live system-total disk B/s
-//   - Sparkline: 60-sample history of system-total
+//   - Sparkline: 60-second history of system-total
 //   - ListView: top processes by total disk I/O
 //   - Per-disk panel: one line per PhysicalDisk instance
 //
@@ -57,6 +57,7 @@ private:
     void UpdateColumnWidths();
     void OnPaint();
     void RefreshData();
+    void RefreshDisks();
     void LayoutChildren();
     void ReleaseBackBuffer();
     RECT ComputeAnchor(HWND trayOwner) const;
@@ -64,6 +65,7 @@ private:
     DiskCounters& counters_;
     HWND          hwnd_               = nullptr;
     HWND          listView_           = nullptr;
+    HWND          diskView_           = nullptr;
     HWND          headerHwnd_         = nullptr;
     HFONT         font_               = nullptr;
     HFONT         fontBold_           = nullptr;
@@ -73,7 +75,6 @@ private:
     UINT          dpi_                = 96;
     Theme         theme_              = Theme::System;
     bool          dark_               = false;
-    uint64_t      lastGeneration_     = 0;
     ULONGLONG     lastDeactivateTick_ = 0;
 };
 

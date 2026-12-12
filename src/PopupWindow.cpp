@@ -22,6 +22,7 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"SpindlrPopup";
 constexpr UINT_PTR kListViewId = 1001;
+constexpr UINT_PTR kDiskViewId = 1002;
 
 // Logical dimensions at 96 DPI.
 constexpr int kPopupWidth     = 472;
@@ -30,7 +31,7 @@ constexpr int kPadding        = 10;
 constexpr int kHeaderHeight   = 26;
 constexpr int kSparkHeight    = 50;
 constexpr int kPerDiskRowH    = 18;
-constexpr int kMaxPerDiskRows = 4;
+constexpr int kVisibleDiskRows = 4;
 constexpr size_t kMaxListRows = 50;
 
 constexpr int kColWidths96[5] = { 166, 54, 76, 76, 76 };
@@ -75,6 +76,9 @@ void PopupWindow::RebuildFonts() {
 
     if (listView_ && newFont) {
         SendMessageW(listView_, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), TRUE);
+    }
+    if (diskView_ && newFont) {
+        SendMessageW(diskView_, WM_SETFONT, reinterpret_cast<WPARAM>(newFont), TRUE);
     }
     if (font_)     DeleteObject(font_);
     if (fontBold_) DeleteObject(fontBold_);
@@ -135,6 +139,17 @@ bool PopupWindow::Create(HINSTANCE hInstance) {
         hwnd_, reinterpret_cast<HMENU>(kListViewId),
         hInstance, nullptr);
 
+    diskView_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
+        WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_NOCOLUMNHEADER | LVS_SINGLESEL,
+        0, 0, 0, 0, hwnd_, reinterpret_cast<HMENU>(kDiskViewId), hInstance, nullptr);
+    if (!listView_ || !diskView_) return false;
+    ListView_SetExtendedListViewStyle(diskView_, LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT);
+    SendMessageW(diskView_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
+    LVCOLUMNW diskCol{};
+    diskCol.mask = LVCF_WIDTH;
+    diskCol.cx = Scale(100);
+    for (int i = 0; i < 4; ++i) ListView_InsertColumn(diskView_, i, &diskCol);
+
     ListView_SetExtendedListViewStyle(listView_,
         LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
     SendMessageW(listView_, WM_SETFONT, reinterpret_cast<WPARAM>(font_), TRUE);
@@ -166,9 +181,12 @@ void PopupWindow::LayoutChildren() {
     const int pad           = Scale(kPadding);
     const int headerH       = Scale(kHeaderHeight);
     const int sparkH        = Scale(kSparkHeight);
-    const int perDiskRowH   = Scale(kPerDiskRowH);
+    RECT row{};
+    const int perDiskRowH = ListView_GetItemRect(diskView_, 0, &row, LVIR_BOUNDS)
+        ? std::max(Scale(kPerDiskRowH), static_cast<int>(row.bottom - row.top))
+        : Scale(kPerDiskRowH);
     const int sparkBottom   = pad + headerH + sparkH;
-    const int perDiskHeight = perDiskRowH * kMaxPerDiskRows + pad;
+    const int perDiskHeight = perDiskRowH * kVisibleDiskRows + pad;
     const int listTop       = sparkBottom + pad;
     const int listBottom    = std::max(listTop + 20, static_cast<int>(client.bottom) - perDiskHeight - pad);
 
@@ -177,6 +195,9 @@ void PopupWindow::LayoutChildren() {
                  std::max(20, static_cast<int>(client.right) - 2 * pad),
                  listBottom - listTop,
                  SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(diskView_, nullptr, pad, listBottom + pad,
+                 std::max(20, static_cast<int>(client.right) - 2 * pad),
+                 perDiskRowH * kVisibleDiskRows, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 RECT PopupWindow::ComputeAnchor(HWND trayOwner) const {
@@ -261,7 +282,6 @@ void PopupWindow::ShowNearTray(HWND trayOwner, bool fromTrayClick) {
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
     LayoutChildren();
 
-    lastGeneration_ = 0; // force fresh populate on open
     RefreshData();
     SetForegroundWindow(hwnd_);
 }
@@ -273,7 +293,6 @@ void PopupWindow::Hide() {
 
 void PopupWindow::OnNewSample() {
     if (!IsVisible()) return;
-    if (lastGeneration_ == counters_.Generation()) return;
     RefreshData();
 }
 
@@ -292,16 +311,61 @@ void PopupWindow::SetTheme(Theme theme) {
         }
         InvalidateRect(listView_, nullptr, TRUE);
     }
+    if (diskView_) {
+        const auto& br = GetThemeBrushes(dark_);
+        ApplyDarkExplorerTheme(diskView_, dark_);
+        ListView_SetBkColor(diskView_, br.bgColor);
+        ListView_SetTextBkColor(diskView_, br.bgColor);
+        ListView_SetTextColor(diskView_, br.fg);
+    }
     if (hwnd_) {
         EnableDarkTitleBar(hwnd_, dark_);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 }
 
+void PopupWindow::RefreshDisks() {
+    if (!diskView_) return;
+    const auto& disks = counters_.PerDiskTotals();
+    const int count = static_cast<int>(disks.size());
+    SendMessageW(diskView_, WM_SETREDRAW, FALSE, 0);
+    int existing = ListView_GetItemCount(diskView_);
+    while (existing > count) ListView_DeleteItem(diskView_, --existing);
+    for (int row = 0; row < count; ++row) {
+        const auto& disk = disks[row];
+        LVITEMW item{};
+        item.mask = LVIF_TEXT;
+        item.iItem = row;
+        item.pszText = const_cast<LPWSTR>(disk.instance.c_str());
+        if (row >= existing) {
+            ListView_InsertItem(diskView_, &item);
+        } else {
+            ListView_SetItem(diskView_, &item);
+        }
+        auto read = L"R  " + FormatRate(disk.readBytesPerSec);
+        auto write = L"W  " + FormatRate(disk.writeBytesPerSec);
+        auto total = L"\u03A3  " + FormatRate(disk.totalBytesPerSec());
+        ListView_SetItemText(diskView_, row, 1, read.data());
+        ListView_SetItemText(diskView_, row, 2, write.data());
+        ListView_SetItemText(diskView_, row, 3, total.data());
+    }
+    SendMessageW(diskView_, WM_SETREDRAW, TRUE, 0);
+    if (existing == 0 && count > 0) LayoutChildren();
+    RECT rc{};
+    GetClientRect(diskView_, &rc);
+    const int width = std::max(1, static_cast<int>(rc.right) / 4);
+    for (int i = 0; i < 4; ++i) {
+        if (ListView_GetColumnWidth(diskView_, i) != width) {
+            ListView_SetColumnWidth(diskView_, i, width);
+        }
+    }
+    InvalidateRect(diskView_, nullptr, FALSE);
+}
+
 void PopupWindow::RefreshData() {
     if (!listView_) return;
 
-    lastGeneration_ = counters_.Generation();
+    RefreshDisks();
 
     // Remember selected PID so in-place refresh preserves user selection.
     unsigned int selectedPid = 0;
@@ -407,7 +471,6 @@ void PopupWindow::OnPaint() {
     const COLORREF sparkBg    = dark_ ? RGB(38, 38, 40)    : RGB(245, 247, 250);
     const COLORREF sparkFrame = dark_ ? RGB(70, 70, 75)    : RGB(200, 205, 215);
     const COLORREF sparkLine  = dark_ ? RGB(120, 180, 255) : RGB(60,  140, 240);
-    const COLORREF perDiskFg  = dark_ ? RGB(210, 210, 210) : RGB(60,  60,  70);
 
     // Clear full client surface before drawing.
     FillRect(memDc, &client, br.bg);
@@ -416,7 +479,6 @@ void PopupWindow::OnPaint() {
     const int pad         = Scale(kPadding);
     const int headerH     = Scale(kHeaderHeight);
     const int sparkH      = Scale(kSparkHeight);
-    const int perDiskRowH = Scale(kPerDiskRowH);
 
     // ----- Header -----
     HFONT oldFont = static_cast<HFONT>(SelectObject(memDc, fontBold_));
@@ -425,7 +487,11 @@ void PopupWindow::OnPaint() {
     wchar_t rateBuf[64];
     FormatRateBuf(counters_.SystemTotalBytesPerSec(), rateBuf, _countof(rateBuf));
     wchar_t headerText[128];
-    swprintf_s(headerText, L"Disk activity   %ls", rateBuf);
+    if (counters_.HasSample()) {
+        swprintf_s(headerText, L"Disk activity   %ls", rateBuf);
+    } else {
+        wcscpy_s(headerText, L"Disk data unavailable");
+    }
 
     RECT headerRect{ pad, pad, client.right - pad, pad + headerH };
     DrawTextW(memDc, headerText, -1, &headerRect,
@@ -433,6 +499,11 @@ void PopupWindow::OnPaint() {
 
     // ----- Sparkline -----
     SelectObject(memDc, font_);
+    if (!counters_.HasSample() || !counters_.ProcessesAvailable()) {
+        SetTextColor(memDc, br.subFg);
+        DrawTextW(memDc, counters_.HasSample() ? L"Process data unavailable" : L"Waiting for a reading...",
+                  -1, &headerRect, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
     RECT sparkRect{ pad, pad + headerH,
                     client.right - pad,
                     pad + headerH + sparkH };
@@ -445,24 +516,28 @@ void PopupWindow::OnPaint() {
     Rectangle(memDc, sparkRect.left, sparkRect.top, sparkRect.right, sparkRect.bottom);
 
     const auto& history = counters_.History();
-    if (history.size() >= 2) {
+    if (!history.empty()) {
         double maxV = 0.0;
-        for (double v : history) {
-            if (v > maxV) maxV = v;
-        }
-        if (maxV < 1.0) maxV = 1.0;
+        for (const auto& sample : history) maxV = std::max(maxV, sample.rate);
 
         const int sparkW = (std::max)(1, static_cast<int>(sparkRect.right - sparkRect.left) - 2);
         const int sparkInnerH = (std::max)(1, static_cast<int>(sparkRect.bottom - sparkRect.top) - 2);
         const int x0 = sparkRect.left + 1;
         const int y0 = sparkRect.top  + 1;
 
-        POINT pts[DiskCounters::kHistoryCapacity];
-        const size_t n = std::min(history.size(), DiskCounters::kHistoryCapacity);
-        const size_t denom = std::max<size_t>(n - 1, 1);
-        for (size_t i = 0; i < n; ++i) {
-            pts[i].x = x0 + static_cast<int>(static_cast<double>(i) * sparkW / denom);
-            pts[i].y = y0 + sparkInnerH - static_cast<int>(history[i] / maxV * sparkInnerH);
+        POINT pts[RateHistory::kCapacity + 1];
+        const auto origin = history.back().end - RateHistory::kSpan;
+        auto xFor = [&](SampleTime t) {
+            const double fraction = std::chrono::duration<double>(t - origin).count() /
+                                    RateHistory::kSpan.count();
+            return x0 + static_cast<int>(fraction * (sparkW - 1));
+        };
+        size_t n = 0;
+        for (const auto& sample : history) {
+            const int y = y0 + sparkInnerH - 1 -
+                static_cast<int>(sample.rate / std::max(1.0, maxV) * (sparkInnerH - 1));
+            if (!n) pts[n++] = {xFor(sample.start), y};
+            pts[n++] = {xFor(sample.end), y};
         }
 
         HPEN linePen = CreatePen(PS_SOLID, (std::max)(1, Scale(2)), sparkLine);
@@ -487,32 +562,6 @@ void PopupWindow::OnPaint() {
 
     SelectObject(memDc, oldPen);
     SelectObject(memDc, oldBrush);
-
-    // ----- Per-disk rows (bottom of popup) -----
-    const auto& disks = counters_.PerDiskTotals();
-    const int rowsTop = client.bottom - pad - perDiskRowH * kMaxPerDiskRows;
-    SetTextColor(memDc, perDiskFg);
-    int yRow  = rowsTop;
-    int shown = 0;
-    wchar_t rBuf[64], wBuf[64], tBuf[64], line[256];
-    for (const auto& d : disks) {
-        if (shown >= kMaxPerDiskRows) break;
-        FormatRateBuf(d.readBytesPerSec,    rBuf, _countof(rBuf));
-        FormatRateBuf(d.writeBytesPerSec,   wBuf, _countof(wBuf));
-        FormatRateBuf(d.totalBytesPerSec(), tBuf, _countof(tBuf));
-        swprintf_s(line, L"%-14ls   R %8ls    W %8ls    \u03A3 %8ls",
-                   d.instance.c_str(), rBuf, wBuf, tBuf);
-        RECT lineRect{ pad, yRow, client.right - pad, yRow + perDiskRowH };
-        DrawTextW(memDc, line, -1, &lineRect,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        yRow += perDiskRowH;
-        ++shown;
-    }
-    if (shown == 0) {
-        RECT lineRect{ pad, rowsTop, client.right - pad, rowsTop + perDiskRowH };
-        DrawTextW(memDc, L"(no disk activity)", -1, &lineRect,
-                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    }
 
     SelectObject(memDc, oldFont);
 
@@ -546,6 +595,7 @@ LRESULT PopupWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
                          SWP_NOZORDER | SWP_NOACTIVATE);
         }
         LayoutChildren();
+        RefreshDisks();
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
@@ -569,7 +619,7 @@ LRESULT PopupWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* hdr = reinterpret_cast<NMHDR*>(lParam);
         if (!hdr) return 0;
 
-        if (hdr->idFrom == kListViewId) {
+        if (hdr->idFrom == kListViewId || hdr->idFrom == kDiskViewId) {
             if (hdr->code == LVN_KEYDOWN) {
                 const auto* kd = reinterpret_cast<NMLVKEYDOWN*>(lParam);
                 if (kd->wVKey == VK_ESCAPE) {
@@ -638,6 +688,7 @@ LRESULT PopupWindow::WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
         ReleaseBackBuffer();
         hwnd_       = nullptr;
         listView_   = nullptr;
+        diskView_   = nullptr;
         headerHwnd_ = nullptr;
         return 0;
     }
